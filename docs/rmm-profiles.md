@@ -117,6 +117,11 @@ The profile needs a `cloudflared` executable in the control-plane container's
 {"binary":"/usr/local/bin/cloudflared"}
 ```
 
+Quick Tunnel provisioning failures reported as a Tunnelstore error include the
+HTTP status and Cloudflare error code in the profile failure message. Other
+provider output is not exposed; update both the central service and its installed
+Cloudflared profile bundle to enable this diagnostic.
+
 The profile source and manifest are maintained in the private
 [`Minimal-RMM-profiles`](https://github.com/CyrilleFranchet/Minimal-RMM-profiles)
 repository. Install the `cloudflared/` directory under the persistent profile

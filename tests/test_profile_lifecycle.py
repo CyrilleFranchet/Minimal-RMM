@@ -72,6 +72,13 @@ class ProfileLifecycleTests(unittest.TestCase):
             self.start()
         self.assertEqual(str(failure.exception), message)
 
+    def test_quick_tunnel_provisioning_failure_is_reported(self):
+        message = "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed"
+        self.runner(f"import json\nprint(json.dumps({{'event': 'error', 'message': {message!r}}}), flush=True)\n")
+        with self.assertRaises(ProfileError) as failure:
+            self.start()
+        self.assertEqual(str(failure.exception), message)
+
     def test_ready_fields_are_allowlisted_and_hostname_is_derived(self):
         self.runner("import json, time\nprint(json.dumps({'event':'ready','public_url':'https://fake.example/','hostname':'private-token','token':'private-token','config':{'token':'private-token'}}), flush=True)\ntime.sleep(60)\n")
         event = self.start()

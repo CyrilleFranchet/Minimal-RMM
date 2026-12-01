@@ -44,6 +44,9 @@ SAFE_PROFILE_ERRORS = frozenset({
     "A tunnel token is required for named mode",
     "Invalid profile configuration",
 })
+SAFE_QUICK_TUNNEL_ERROR = re.compile(
+    r"quick tunnel provisioning failed with status [0-9]{3}: \[[0-9]{1,8}\] Tunnelstore request failed"
+)
 
 
 class ProfileError(RuntimeError):
@@ -230,7 +233,8 @@ class ProfileProcess:
                     elif event.get("event") == "error":
                         # Only known fixed messages are safe to expose publicly.
                         message = event.get("message")
-                        self._error = (message if isinstance(message, str) and message in SAFE_PROFILE_ERRORS
+                        self._error = (message if isinstance(message, str) and
+                                       (message in SAFE_PROFILE_ERRORS or SAFE_QUICK_TUNNEL_ERROR.fullmatch(message))
                                        else "profile runner reported a failure")
                         self._ready.set()
         except (OSError, ValueError):
