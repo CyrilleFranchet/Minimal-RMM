@@ -25,6 +25,11 @@
         group = document.createElement("fieldset");
         const legend = document.createElement("legend"); legend.textContent = setting.group || "General";
         group.append(legend); groups.set(setting.group, group); $("fields").append(group);
+        if (setting.group === "Cloudflare") {
+          const guidance = document.createElement("p"); guidance.className = "ai-hint";
+          guidance.textContent = "For a named tunnel, first create a remotely managed tunnel and published hostname route in Cloudflare. Point the route to the beacon listener reachable from cloudflared (normally http://127.0.0.1:8081), then select named and enter the HTTPS public URL and tunnel connector token below. Save and restart the central service. Connector readiness does not verify DNS or the published route.";
+          group.append(guidance);
+        }
       }
       const row = document.createElement("div"); row.className = "service-setting";
       const label = document.createElement("label"); label.textContent = setting.label || setting.key;
@@ -63,7 +68,7 @@
       row.append(label, input, help, resetLabel); group.append(row);
       fields.push({ setting, input, reset, initial });
     }
-    $("scope").textContent = `Settings owner: ${snapshot.scope}. Changes apply after restarting this process. Environment variables override saved values.`;
+    $("scope").textContent = `Settings owner: ${snapshot.scope}. Cloudflare settings belong to the central server. Changes apply after restarting this process. Environment variables override saved values.`;
     loaded = true;
     status(snapshot.restart_required ? "Saved changes are pending a process restart." : "Settings loaded.");
   }
