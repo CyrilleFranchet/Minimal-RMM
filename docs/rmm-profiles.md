@@ -97,6 +97,12 @@ restart the central service before starting the profile. The external profile
 bundle must also be updated; updating only Minimal-RMM does not update a bundle
 already copied into the profile store. No agent DLL rebuild is needed.
 
+From a workspace WebUI, first enable central administration as described in
+[service settings](service-settings.md#central-administration-from-a-workspace),
+then use **Config → Central configuration**. Profile start and stop use the same
+administrator credential. When connected directly to central, use **Config →
+Service settings** instead.
+
 ### Quick Tunnel
 
 The Cloudflared bundle runs:
@@ -177,7 +183,7 @@ the TUN helper inside the workspace when needed. The distributed central image
 does not own the workspace helper.
 
 Profiles do not start automatically by default. Use **Config → Beacon transport →
-Start profile** in the central WebUI. With `RMM_PROFILE_AUTOSTART=1`, the selected
+Start profile** in the WebUI. With `RMM_PROFILE_AUTOSTART=1`, the selected
 `RMM_PROFILE_NAME` starts after the listeners bind. If it is not installed or
 its provider binary is missing, the server remains available on the two local
 listeners and reports the profile error through the log and API.

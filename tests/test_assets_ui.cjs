@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { test } = require('node:test');
 
-function fixture(respond) {
+function fixture(respond, workspace = false) {
   class Element {
     constructor() {
       this.value = ''; this.textContent = ''; this.handlers = {}; this.children = [];
@@ -21,7 +21,7 @@ function fixture(respond) {
     return elements.get(id);
   };
   const calls = [];
-  const window = { rmmState: { authGeneration: 1, token: 'alice' },
+  const window = { RMM_WORKSPACE_MODE: workspace, rmmState: { authGeneration: 1, token: 'alice' },
     rmmApi: async (url, args = {}) => { calls.push({ url, args }); return respond(url, args); } };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../web/assets.js'), 'utf8'), {
     window, document: { readyState: 'complete', querySelector: get, createElement: () => new Element() },
@@ -29,6 +29,18 @@ function fixture(respond) {
   });
   return { window, calls, get, click: (id) => get(id).handlers.click() };
 }
+
+test('profile controls use central proxy only from workspace', async () => {
+  for (const workspace of [false, true]) {
+    for (const action of ['start', 'stop']) {
+      const ui = fixture(() => ({ status: 200, data: {} }), workspace);
+      await ui.click(`#asset-profile-${action}`);
+      assert.equal(ui.calls[0].url, workspace ? '/central/profile' : '/profile');
+      assert.equal(ui.calls[0].args.method, 'POST');
+      assert.deepEqual(JSON.parse(ui.calls[0].args.body), action === 'start' ? { name: 'cloudflared' } : { stop: true });
+    }
+  }
+});
 
 test('profile start and stop failures remain visible after transport refresh', async () => {
   for (const action of ['start', 'stop']) {

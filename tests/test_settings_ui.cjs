@@ -8,15 +8,15 @@ const root = path.join(__dirname, '..');
 
 function fixture(options = {}) {
   class Element {
-    constructor(tag = '') { this.tag = tag; this.children = []; this.handlers = {}; this.value = ''; this.checked = false; this.classList = { toggle() {} }; }
+    constructor(tag = '') { this.tag = tag; this.children = []; this.handlers = {}; this.value = ''; this.checked = false; this.classList = { toggle() {}, remove() {} }; }
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
     addEventListener(name, callback) { this.handlers[name] = callback; }
     setAttribute(name, value) { this[name] = value; }
   }
   const html = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
-  const elements = new Map([...html.matchAll(/id="(service-settings-[^"]+|config-toggle-btn)"/g)].map((match) => [match[1], new Element()]));
-  const calls = []; let ready;
+  const elements = new Map([...html.matchAll(/id="((?:service|central)-settings-[^"]+|config-toggle-btn|ui-config-dialog)"/g)].map((match) => [match[1], new Element()]));
+  const calls = []; const ready = [];
   let snapshot = structuredClone(options.snapshot || { scope: 'workspace', restart_required: false, settings: [
     { key: 'RMM_ASSET_MAX_BYTES', label: 'Asset limit', group: 'Limits', type: 'integer', secret: false, value: 1024, saved_value: null, source: 'default', restart_required: false },
     { key: 'RMM_AI_USE_MCP', label: 'MCP', group: 'AI', type: 'boolean', secret: false, value: true, saved_value: null, source: 'default', restart_required: false },
@@ -25,15 +25,17 @@ function fixture(options = {}) {
   ] });
   const request = async (url, args) => {
     const body = args.body ? JSON.parse(args.body) : null; calls.push({ url, method: args.method, body });
+    if (options.wait && url === '/central/settings') await options.wait;
     if (options.fail) return { status: 503, data: { error: 'settings_unavailable' } };
     if (args.method === 'PATCH') snapshot.restart_required = true;
     return { status: 200, data: structuredClone(snapshot) };
   };
+  const win = { rmmApi: request, RMM_WORKSPACE_MODE: Boolean(options.workspace) };
   vm.runInNewContext(fs.readFileSync(path.join(root, 'web/settings.js'), 'utf8'), {
     document: { getElementById: (id) => { assert.ok(elements.has(id), id); return elements.get(id); }, createElement: (tag) => new Element(tag),
-      addEventListener: (_, callback) => { ready = callback; } }, window: { rmmApi: request }, console,
+      addEventListener: (_, callback) => { ready.push(callback); } }, window: win, console,
   });
-  ready();
+  ready.forEach((callback) => callback());
   const get = (id) => elements.get(`service-settings-${id}`);
   const click = async (id) => { const element = id === 'open' ? elements.get('config-toggle-btn') : get(id); await element.handlers.click(); };
   const row = (key) => {
@@ -42,8 +44,45 @@ function fixture(options = {}) {
     }
     throw new Error(`Missing setting ${key}`);
   };
-  return { get, click, row, calls, options };
+  return { get, click, row, calls, options, elements, win };
 }
+
+test('workspace flag loads before settings controller', () => {
+  const html = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
+  assert.ok(html.indexOf('src="workspace-config.js"') < html.indexOf('src="settings.js"'));
+});
+
+test('closing or changing authentication clears central settings and rejects late responses', async () => {
+  let release; const wait = new Promise((resolve) => { release = resolve; });
+  const ui = fixture({ workspace: true, wait }); await ui.click('open');
+  const section = ui.elements.get('central-settings-section'); section.open = true;
+  const pending = section.handlers.toggle();
+  ui.elements.get('ui-config-dialog').handlers.close();
+  release(); await pending;
+  assert.equal(ui.elements.get('central-settings-fields').children.length, 0);
+  assert.equal(ui.elements.get('central-settings-save').disabled, true);
+  ui.options.wait = null; section.open = true; await section.handlers.toggle();
+  const group = ui.elements.get('central-settings-fields').children[2];
+  group.children[1].children[1].value = 'unsaved-secret';
+  ui.elements.get('central-settings-credential-value').value = 'unsaved-credential';
+  ui.win.resetRmmCentralSettings();
+  assert.equal(ui.elements.get('central-settings-fields').children.length, 0);
+  assert.equal(ui.elements.get('central-settings-credential-value').value, '');
+  assert.equal(ui.elements.get('central-settings-save').disabled, true);
+});
+
+test('workspace central settings use a separate endpoint and editor', async () => {
+  const ui = fixture({ workspace: true }); await ui.click('open');
+  const section = ui.elements.get('central-settings-section'); section.open = true;
+  await section.handlers.toggle();
+  assert.equal(ui.calls.at(-1).url, '/central/settings');
+  const group = ui.elements.get('central-settings-fields').children[0];
+  assert.equal(group.children[1].children[1].id, 'central-setting-RMM_ASSET_MAX_BYTES');
+  group.children[1].children[1].value = '4096';
+  await ui.elements.get('central-settings-save').handlers.click();
+  assert.equal(ui.calls.at(-1).url, '/central/settings');
+  assert.deepEqual(ui.calls.at(-1).body, { settings: { RMM_ASSET_MAX_BYTES: 4096 } });
+});
 
 test('loads owner scope and sends only typed changes with blank secrets untouched', async () => {
   const ui = fixture(); await ui.click('open');

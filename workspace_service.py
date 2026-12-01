@@ -922,6 +922,7 @@ class WorkspaceUpstream:
         path: str,
         body: dict[str, Any] | None = None,
         timeout: float = 30,
+        admin_token: str = "",
     ) -> tuple[int, Any, str]:
         """Send one JSON or binary request to the central broker."""
         if self._stopping.is_set():
@@ -961,11 +962,12 @@ class WorkspaceUpstream:
 
         opener = urllib.request.build_opener(HttpHandler(), HttpsHandler(), NoRedirect())
         data = None
-        headers = {
-            "Accept": "application/json",
-            "X-RMM-Workspace": self.workspace_id,
-            "X-RMM-Workspace-Token": self.workspace_token,
-        }
+        headers = {"Accept": "application/json"}
+        if admin_token:
+            headers["Authorization"] = f"Bearer {admin_token}"
+        else:
+            headers["X-RMM-Workspace"] = self.workspace_id
+            headers["X-RMM-Workspace-Token"] = self.workspace_token
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -1449,6 +1451,19 @@ class WorkspaceService:
         """Forward a non-local API call to the central broker."""
         return self.upstream.request(method, path, body, timeout=timeout)
 
+    def _central_admin_request(self, method: str, path: str, body: dict[str, Any] | None = None):
+        """Forward only central settings and profile operations with the administrator credential."""
+        allowed = {("GET", "/api/v1/settings"), ("PATCH", "/api/v1/settings"),
+                   ("POST", "/api/v1/profile")}
+        if (method, path) not in allowed:
+            return 403, {"error": "administrator_operation_not_allowed"}, "application/json"
+        if not self.local_token:
+            return 403, {"error": "workspace_authentication_required", "detail": "Configure a local workspace operator token and restart the workspace before enabling central administration."}, "application/json"
+        token = settings_getenv("RMM_CENTRAL_ADMIN_TOKEN", "").strip()
+        if not token:
+            return 403, {"error": "central_admin_token_not_configured", "detail": "Configure the central administrator token in workspace service settings and restart the workspace."}, "application/json"
+        return self.upstream.request(method, path, body, timeout=45, admin_token=token)
+
     def _rclone_config(self) -> dict[str, Any]:
         """Return local profiles combined with central execution capabilities."""
         load_error = None
@@ -1578,6 +1593,8 @@ class WorkspaceService:
         if parts == ["settings"]:
             status, payload = settings_api(self.settings, "GET")
             return status, payload, "application/json"
+        if parts == ["central", "settings"]:
+            return self._central_admin_request("GET", "/api/v1/settings")
         if parts and parts[0] == "embeddings":
             return self._embedding_api("GET", parts)
         if parts == ["plugin-releases"]:
@@ -1688,6 +1705,8 @@ class WorkspaceService:
     def post_json(self, path: str, body: dict[str, Any]) -> tuple[int, Any, str] | None:
         """Handle local pivot and AI persistence endpoints or return ``None``."""
         parts = [part for part in path[len("/api/v1/"):].split("/") if part] if path.startswith("/api/v1/") else []
+        if parts == ["central", "profile"]:
+            return self._central_admin_request("POST", "/api/v1/profile", body)
         if parts == ["bloodhound"]:
             status, payload = bloodhound_api(self.store.data_dir / "bloodhound", body)
             return status, payload, "application/json"
@@ -1854,6 +1873,8 @@ class WorkspaceService:
     def patch_json(self, path: str, body: dict[str, Any]) -> tuple[int, Any, str] | None:
         """Handle local asset enablement updates or return ``None`` for proxying."""
         parts = [part for part in path[len("/api/v1/"):].split("/") if part] if path.startswith("/api/v1/") else []
+        if parts == ["central", "settings"]:
+            return self._central_admin_request("PATCH", "/api/v1/settings", body)
         if parts == ["settings"]:
             status, payload = settings_api(self.settings, "PATCH", body)
             return status, payload, "application/json"

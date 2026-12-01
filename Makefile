@@ -126,6 +126,8 @@ check-agent-deployment:
 	@node tests/test_agent_generator_workspace.cjs
 
 check-web-contracts:
+	@$(PYTHON) -m unittest tests.test_central_admin_integration
+	@node --test tests/test_settings_ui.cjs
 	@node tests/test_whoami_shell.cjs
 	@node tests/test_credentials_ui.cjs
 	@$(PYTHON) scripts/check_web_contracts.py

@@ -1,5 +1,12 @@
 # Progress Log
 
+## 2026-12-01 — Central configuration from a workspace
+
+- Added a central settings editor and profile controls in workspace WebUI, using
+  a separately configured write-only central administrator credential.
+- Required workspace authentication and restricted administrator forwarding to
+  central settings and profile operations. Direct central access remains available.
+
 ## 2026-12-01 — Start beacon transport manually by default
 
 - Disabled profile autostart by default; the central WebUI can start and stop

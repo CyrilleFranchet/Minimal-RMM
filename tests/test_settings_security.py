@@ -12,7 +12,7 @@ import rmm_settings
 from rmm_mcp_client import McpRmmSession
 from rmm_tools import make_client
 from server_rmm import RMMHandler
-from workspace_service import WorkspaceService
+from workspace_service import WorkspaceService, WorkspaceUpstream
 
 
 class ScopedHandler:
@@ -51,6 +51,66 @@ class SettingsSecurityTests(unittest.TestCase):
         self.runtime = runtime.start().return_value
         self.runtime.status.return_value = {'exegol_status': 'ready'}
         self.addCleanup(runtime.stop)
+
+    def test_workspace_central_administration_requires_explicit_token(self):
+        service = WorkspaceService.__new__(WorkspaceService)
+        service.upstream = Mock()
+        service.local_token = 'workspace-local-secret'
+        with patch('workspace_service.settings_getenv', return_value=''):
+            status, body, _ = service.get_json('/api/v1/central/settings', {})
+        self.assertEqual(status, 403)
+        self.assertEqual(body['error'], 'central_admin_token_not_configured')
+        service.upstream.request.assert_not_called()
+        with patch('workspace_service.settings_getenv', return_value='admin-secret'):
+            self.assertEqual(service._central_admin_request('POST', '/api/v1/sessions', {})[0], 403)
+            service.local_token = ''
+            status, body, _ = service._central_admin_request('GET', '/api/v1/settings')
+        self.assertEqual(status, 403)
+        self.assertEqual(body['error'], 'workspace_authentication_required')
+        service.upstream.request.assert_not_called()
+
+    def test_workspace_central_admin_routes_are_explicit(self):
+        service = WorkspaceService.__new__(WorkspaceService)
+        service.upstream = Mock()
+        service.local_token = 'workspace-local-secret'
+        service.upstream.request.return_value = (200, {'ok': True}, 'application/json')
+        with patch('workspace_service.settings_getenv', return_value='admin-secret'):
+            service.get_json('/api/v1/central/settings', {})
+            service.patch_json('/api/v1/central/settings', {'settings': {'RMM_CLOUDFLARE_MODE': 'named'}})
+            service.post_json('/api/v1/central/profile', {'name': 'cloudflared'})
+        self.assertEqual(service.upstream.request.call_args_list, [
+            unittest.mock.call('GET', '/api/v1/settings', None, timeout=45, admin_token='admin-secret'),
+            unittest.mock.call('PATCH', '/api/v1/settings', {'settings': {'RMM_CLOUDFLARE_MODE': 'named'}}, timeout=45, admin_token='admin-secret'),
+            unittest.mock.call('POST', '/api/v1/profile', {'name': 'cloudflared'}, timeout=45, admin_token='admin-secret'),
+        ])
+
+    def test_central_admin_token_is_write_only_workspace_setting(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = rmm_settings.SettingsStore(Path(root) / 'settings.json', 'workspace', environment={})
+            snapshot = store.update({'settings': {'RMM_CENTRAL_ADMIN_TOKEN': 'admin-secret'}})
+            self.assertNotIn('admin-secret', json.dumps(snapshot))
+            row = next(item for item in snapshot['settings'] if item['key'] == 'RMM_CENTRAL_ADMIN_TOKEN')
+            self.assertTrue(row['secret'])
+
+    def test_upstream_admin_credential_is_only_sent_when_requested(self):
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.headers.get_content_type.return_value = 'application/json'
+        response.read.return_value = b'{}'
+        response.status = 200
+        opener = Mock()
+        opener.open.return_value = response
+        upstream = WorkspaceUpstream('https://central.example', 'alice', 'workspace-secret')
+        with patch('workspace_service.urllib.request.build_opener', return_value=opener):
+            upstream.request('GET', '/api/v1/settings', admin_token='admin-secret')
+            admin_request = opener.open.call_args.args[0]
+            upstream.request('GET', '/api/v1/health')
+            workspace_request = opener.open.call_args.args[0]
+        self.assertEqual(admin_request.get_header('Authorization'), 'Bearer admin-secret')
+        self.assertIsNone(admin_request.get_header('X-rmm-workspace-token'))
+        self.assertIsNone(workspace_request.get_header('Authorization'))
+        self.assertEqual(workspace_request.get_header('X-rmm-workspace-token'), 'workspace-secret')
 
     def test_retired_global_plugin_path_does_not_override_delivery_cache(self):
         with tempfile.TemporaryDirectory() as root:

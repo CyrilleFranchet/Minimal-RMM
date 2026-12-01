@@ -54,6 +54,7 @@ FIELDS = {
     "RMM_WORKSPACES": field("Workspace IDs and tokens", "Authentication", "json", {}, scopes=S, secret=True),
     "RMM_WORKSPACE_ID": field("Workspace ID", "Connection", scopes=ALL),
     "RMM_WORKSPACE_TOKEN": field("Workspace token", "Connection", scopes=ALL, secret=True),
+    "RMM_CENTRAL_ADMIN_TOKEN": field("Central administrator token", "Connection", scopes=W, secret=True),
     "RMM_C2_URL": field("Central server URL", "Connection", default="http://127.0.0.1:8080", scopes=W),
     "RMM_SERVER_URL": field("Operator service URL", "Connection", default="http://127.0.0.1:8787", scopes=C),
     "RMM_BASE_URL": field("Legacy operator URL", "Connection", scopes=C),

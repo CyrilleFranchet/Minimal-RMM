@@ -89,6 +89,25 @@ recovery work without restarting the workspace. Their provenance and restart
 flags reflect the active credentials; explicit environment overrides still win.
 Re-run `run --docker` after listener changes to regenerate container mappings.
 
+### Central administration from a workspace
+
+To enable central configuration from a workspace, save the central server's
+administrator token as the write-only workspace setting `RMM_CENTRAL_ADMIN_TOKEN`
+and restart that workspace service. A local workspace operator token must also
+be configured; central administration is disabled without local authentication.
+The workspace stores the administrator token in its private
+settings file. Any operator authenticated to that workspace can then change all
+central settings and start or stop central profiles. Only configure this credential
+in a workspace whose operators should have central administrator access.
+
+Workspace `GET/PATCH /api/v1/central/settings` forwards only to the central
+settings endpoint. Workspace `POST /api/v1/central/profile` forwards only to the
+central profile endpoint. These requests use the administrator token; ordinary
+workspace requests continue using the workspace token. The forwarding client
+does not follow redirects. Protect the connection between workspace and central,
+as an HTTP central URL does not encrypt either credential. Standalone central
+service clients continue to use `/api/v1/settings` and `/api/v1/profile` directly.
+
 ## Rclone registration and migration
 
 A file copied directly to `assets/rclone/` is **not active** until registered.

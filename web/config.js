@@ -323,7 +323,7 @@
   function renderConfigNav(dialog) {
     const nav = $("#ui-config-nav");
     if (!nav) return;
-    const sections = [...dialog.querySelectorAll(".ui-config-card > details")];
+    const sections = [...dialog.querySelectorAll(".ui-config-card > details")].filter((section) => !section.classList.contains("hidden"));
     nav.replaceChildren(
       ...sections.map((section) => {
         const button = document.createElement("button");

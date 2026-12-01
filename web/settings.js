@@ -1,9 +1,21 @@
 /* Service-owned persistent settings; credentials never enter browser storage. */
 (function () {
-  const $ = (id) => document.getElementById(`service-settings-${id}`);
+ function controller(prefix, endpoint, central) {
+  const $ = (id) => document.getElementById(`${prefix}-${id}`);
   let fields = [];
   let loaded = false;
   let busy = false;
+  let epoch = 0;
+
+  function reset() {
+    epoch += 1; loaded = false; busy = false; fields = [];
+    if (central) document.getElementById("central-settings-section").open = false;
+    $("fields").replaceChildren(); $("fields").disabled = true;
+    $("save").disabled = true; $("add-credential").disabled = true;
+    $("credential-key").value = ""; $("credential-value").value = "";
+    $("credential-key").disabled = true; $("credential-value").disabled = true;
+    $("reload").disabled = false; status("");
+  }
 
   function status(message, error = false) {
     $("status").textContent = message;
@@ -34,7 +46,7 @@
       const row = document.createElement("div"); row.className = "service-setting";
       const label = document.createElement("label"); label.textContent = setting.label || setting.key;
       const input = document.createElement(setting.secret ? "input" : setting.choices?.length ? "select" : setting.type === "json" ? "textarea" : "input");
-      input.id = `service-setting-${setting.key}`; label.htmlFor = input.id;
+      input.id = `${central ? "central-setting" : "service-setting"}-${setting.key}`; label.htmlFor = input.id;
       input.autocomplete = "off";
       const initial = setting.saved_value !== null && setting.saved_value !== undefined ? setting.saved_value : setting.value;
       if (setting.secret) {
@@ -68,13 +80,13 @@
       row.append(label, input, help, resetLabel); group.append(row);
       fields.push({ setting, input, reset, initial });
     }
-    $("scope").textContent = `Settings owner: ${snapshot.scope}. Cloudflare settings belong to the central server. Changes apply after restarting this process. Environment variables override saved values.`;
+    $("scope").textContent = `Settings owner: ${snapshot.scope}. Cloudflare settings belong to the central server. Changes apply after restarting ${central ? "the central service" : "this process"}. Environment variables override saved values.`;
     loaded = true;
     status(snapshot.restart_required ? "Saved changes are pending a process restart." : "Settings loaded.");
   }
 
   async function request(method, values) {
-    const response = await window.rmmApi("/settings", { method, headers: { "Content-Type": "application/json" },
+    const response = await window.rmmApi(endpoint, { method, headers: { "Content-Type": "application/json" },
       ...(values === undefined ? {} : { body: JSON.stringify({ settings: values }) }) });
     if (response.status !== 200) throw new Error(response.data?.detail || response.data?.error || `HTTP ${response.status}`);
     return response.data;
@@ -108,10 +120,13 @@
 
   async function perform(action) {
     if (busy) return;
+    const operationEpoch = epoch;
+    const current = () => operationEpoch === epoch;
     busy = true; $("fields").disabled = true; $("save").disabled = true; $("reload").disabled = true; $("add-credential").disabled = true;
     $("credential-key").disabled = true; $("credential-value").disabled = true;
-    try { await action(); } catch (error) { status(error.message, true); }
+    try { await action(current); } catch (error) { if (current()) status(error.message, true); }
     finally {
+      if (!current()) return;
       busy = false; $("fields").disabled = !loaded; $("save").disabled = !loaded; $("reload").disabled = false; $("add-credential").disabled = !loaded;
       $("credential-key").disabled = !loaded; $("credential-value").disabled = !loaded;
     }
@@ -120,27 +135,38 @@
   async function load() {
     if (busy) return;
     loaded = false;
-    await perform(async () => { status("Loading service settings…"); render(await request("GET")); });
+    await perform(async (current) => { status("Loading service settings…"); const snapshot = await request("GET"); if (current()) render(snapshot); });
   }
 
   document.addEventListener("DOMContentLoaded", () => {
     $("reload").addEventListener("click", load);
-    $("save").addEventListener("click", () => perform(async () => {
+    $("save").addEventListener("click", () => perform(async (current) => {
       const values = changes();
       if (!Object.keys(values).length) { status("No changes to save."); return; }
-      status("Saving settings…"); render(await request("PATCH", values));
-      status("Settings saved. Restart this process to apply changes; environment overrides still take precedence.");
+      status("Saving settings…"); const snapshot = await request("PATCH", values); if (!current()) return; render(snapshot);
+      status(`Settings saved. Restart ${central ? "the central service" : "this process"} to apply changes; environment overrides still take precedence.`);
     }));
-    $("add-credential").addEventListener("click", () => perform(async () => {
+    $("add-credential").addEventListener("click", () => perform(async (current) => {
       if (Object.keys(changes()).length) throw new Error("Save or reload your other settings before adding a credential.");
       const key = $("credential-key").value.trim();
       const value = $("credential-value").value;
       if (!/^RMM_PLUGIN_TOKEN_[A-Z0-9_]{1,100}$/.test(key)) throw new Error("Use RMM_PLUGIN_TOKEN_<NAME> with uppercase letters, digits, or underscores.");
       if (!value) throw new Error("Enter a credential value.");
-      status("Saving credential…"); render(await request("PATCH", { [key]: value }));
+      status("Saving credential…"); const snapshot = await request("PATCH", { [key]: value }); if (!current()) return; render(snapshot);
       $("credential-key").value = ""; $("credential-value").value = "";
-      status("Credential saved. Restart this process, then select its key in the plugin source editor.");
+      status(`Credential saved. Restart ${central ? "the central service" : "this process"}, then select its key in the plugin source editor.`);
     }));
-    document.getElementById("config-toggle-btn").addEventListener("click", load);
+    if (central) document.getElementById("central-settings-section").addEventListener("toggle", () => {
+      if (document.getElementById("central-settings-section").open && !loaded) return load();
+    });
+    else document.getElementById("config-toggle-btn").addEventListener("click", load);
+    if (central) document.getElementById("ui-config-dialog").addEventListener("close", reset);
   });
+ if (central) window.resetRmmCentralSettings = reset;
+ }
+ controller("service-settings", "/settings", false);
+ if (window.RMM_WORKSPACE_MODE) {
+   document.addEventListener("DOMContentLoaded", () => document.getElementById("central-settings-section").classList.remove("hidden"));
+   controller("central-settings", "/central/settings", true);
+ }
 })();

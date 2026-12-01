@@ -1393,6 +1393,7 @@ async function handleLiveEvent(ev, sessionId) {
 
 function disconnectWebSocket() {
   window.rmmCredentials?.reset();
+  window.resetRmmCentralSettings?.();
   state.connectionGeneration = (state.connectionGeneration || 0) + 1;
   state.workspaceReachable = false;
   clearWebSocketReconnectTimer();
@@ -2689,6 +2690,7 @@ function configureWorkspaceAccess(health) {
 
 async function connect() {
   window.rmmAiOperationDetails?.reset();
+  window.resetRmmCentralSettings?.();
   const authGeneration = state.authGeneration = (state.authGeneration || 0) + 1;
   const token = $("#token-input").value.trim();
   state.token = token;

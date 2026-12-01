@@ -494,6 +494,27 @@
         </details>
         <p id="service-settings-status" class="ui-config-status" role="status" aria-live="polite"></p>
       </details>
+      <details class="asset-manager hidden" id="central-settings-section">
+        <summary>Central configuration</summary>
+        <p id="central-settings-scope" class="ai-hint">Central settings require a central administrator token configured in workspace service settings and a workspace restart.</p>
+        <p class="ai-hint">All authenticated operators of this workspace can administer central settings and transport when this credential is configured. Protect the workspace login and connection to central.</p>
+        <p class="ai-hint">Central credentials are write-only. Saving changes requires a central service restart.</p>
+        <fieldset id="central-settings-fields" disabled><legend class="sr-only">Central settings fields</legend></fieldset>
+        <div class="embedding-actions">
+          <button type="button" id="central-settings-save" disabled>Save settings</button>
+          <button type="button" id="central-settings-reload" class="secondary">Reload settings</button>
+        </div>
+        <details>
+          <summary>Add a named plugin credential</summary>
+          <label for="central-settings-credential-key">Credential key</label>
+          <input id="central-settings-credential-key" placeholder="RMM_PLUGIN_TOKEN_TEAM" autocomplete="off" aria-describedby="central-settings-credential-help">
+          <label for="central-settings-credential-value">Credential value</label>
+          <input id="central-settings-credential-value" type="password" autocomplete="new-password">
+          <p id="central-settings-credential-help" class="ai-hint">The value is never returned.</p>
+          <button type="button" id="central-settings-add-credential">Save credential</button>
+        </details>
+        <p id="central-settings-status" class="ui-config-status" role="status" aria-live="polite"></p>
+      </details>
       <details class="asset-manager" id="plugins-section">
         <summary>Plugins</summary>
         <h3>1. Choose a source</h3>
@@ -770,8 +791,8 @@
 
   <script src="theme.js"></script>
   <script src="config.js"></script>
-  <script src="settings.js"></script>
   <script src="workspace-config.js"></script>
+  <script src="settings.js"></script>
   <script src="app.js"></script>
   <script src="credentials.js"></script>
   <script src="assets.js"></script>

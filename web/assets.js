@@ -218,7 +218,7 @@
   async function startProfile() {
     const context = connectionContext();
     const name = $("#asset-profile-name")?.value.trim() || "cloudflared";
-    const result = await api()("/profile", {
+    const result = await api()(window.RMM_WORKSPACE_MODE ? "/central/profile" : "/profile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name }),
@@ -230,7 +230,7 @@
 
   async function stopProfile() {
     const context = connectionContext();
-    const result = await api()("/profile", {
+    const result = await api()(window.RMM_WORKSPACE_MODE ? "/central/profile" : "/profile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ stop: true }),
