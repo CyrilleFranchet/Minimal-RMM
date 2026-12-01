@@ -534,7 +534,7 @@ func wmiDirectRaw() (locator, hr uintptr) {
 // for deletion; which key — under the caller's profile (for example an
 // in-memory agent whose WinRM host kept the user token without owning the
 // profile hive) or under the machine classes store — only registry-level
-// evidence can tell, per docs/wmi-com-lifecycle.md. The deletion
+// evidence can tell, per docs/wmi-key-deleted-diagnosis.md. The deletion
 // completes only when the last handle to the key closes, so a failure that
 // persists through the schedule proves persistence, not a different cause.
 // An activation that still fails after the schedule is exhausted keeps
@@ -684,20 +684,30 @@ func wmiCreateProcessChain(host, command string, identity *winrmCredentials, amb
 			useExplicitBlanket = true
 		}
 	}
+	// ConnectServer with bounded retry for ERROR_KEY_DELETED: the DCOM proxy
+	// activation inside ConnectServer can hit the same class-store tombstone
+	// that affects CoCreateInstance.  Unlike the locator (which we can bypass
+	// with DllGetClassObject), the proxy infrastructure is internal to COM.
+	// We use the same backoff schedule (250ms / 1s / 3s), and if the schedule
+	// is exhausted we try once more after remounting the user's profile hive.
 	connectHR := comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
 		authority, 0,
 		uintptr(unsafe.Pointer(&services)))
-	if connectHR == hrErrorKeyDeleted {
-		// The DCOM proxy activation inside ConnectServer hit the same
-		// class-store tombstone that affects CoCreateInstance.  Unlike the
-		// locator (which we can bypass with DllGetClassObject), the proxy
-		// infrastructure is internal to COM — the only fix is to remount
-		// the user's registry hive so the tombstoned keys become live.
-		if profileErr := wmiEnsureProfileLoaded(); profileErr == nil {
-			connectHR = comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
-				authority, 0,
-				uintptr(unsafe.Pointer(&services)))
+	for attempt := 0; connectHR == hrErrorKeyDeleted; attempt++ {
+		delay, retry := cocreateRetryDelay(connectHR, attempt)
+		if !retry {
+			// Schedule exhausted — try reloading the user profile once.
+			if profileErr := wmiEnsureProfileLoaded(); profileErr == nil {
+				connectHR = comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
+					authority, 0,
+					uintptr(unsafe.Pointer(&services)))
+			}
+			break
 		}
+		wmiCocreateRetrySleep(delay)
+		connectHR = comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
+			authority, 0,
+			uintptr(unsafe.Pointer(&services)))
 	}
 	if connectHR != 0 {
 		return fmt.Errorf("WMI connect to %s: COM method 3 failed: 0x%08x", host, connectHR)
