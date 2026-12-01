@@ -575,7 +575,7 @@ def spawn_session(
     register_timeout: float = 60,
     verify_timeout: float = 120,
 ) -> str:
-    """Spawn a detached second Go agent and confirm fresh registration. Children inherit the source agent's compiled debug mode. Debug is selected only at build time. verify=False reports an unconfirmed request only."""
+    """Spawn a detached child Go agent on the SAME host as the source session. This is NOT lateral movement — the new agent runs on the same machine under the same identity. To deploy an agent on a different host, use lateral_move instead. Children inherit the source agent's compiled debug mode. Debug is selected only at build time. verify=False reports an unconfirmed request only."""
     return tool_spawn_session(
         _client(),
         session_ref,
@@ -722,7 +722,7 @@ def spawnas(
     register_timeout: float = 60,
     verify_timeout: float = 120,
 ) -> str:
-    """Spawn under a different identity using CreateProcessWithLogonW. The deployment streams the server-staged workspace agent build instead of relaunching the source binary, so memory-hosted source sessions can run it; the spawned child is a full on-disk session that outlives its source. Children inherit the source agent's compiled debug mode, selected only at build time. Diagnostic events are sanitized; raw runtime crash output may contain sensitive data. Pass cred_id from creds_add, or domain/user/password directly."""
+    """Spawn a child Go agent on the SAME host under a different Windows identity using CreateProcessWithLogonW. This is NOT lateral movement — the new session runs on the same machine as the source. To deploy an agent on a different host, use lateral_move instead. The deployment streams the server-staged workspace agent build instead of relaunching the source binary, so memory-hosted source sessions can run it; the spawned child is a full on-disk session that outlives its source. Children inherit the source agent's compiled debug mode, selected only at build time. Diagnostic events are sanitized; raw runtime crash output may contain sensitive data. Pass cred_id from creds_add, or domain/user/password directly."""
     return tool_spawnas(
         _client(), session_ref,
         cred_id=cred_id, user=user, domain=domain, password=password,
@@ -742,7 +742,7 @@ def runas(
     password: str = "",
     timeout: float = 120,
 ) -> str:
-    """Run a shell command on a Go agent under a different process identity using the cascade. Pass cred_id from creds_add, or domain/user/password directly."""
+    """Run a shell command on the SAME host as the Go agent session, under a different process identity, using the cascade. This is NOT lateral movement — the command executes locally on the current session's machine. To run a command on a different host, use lateral_move to get a session there first. Pass cred_id from creds_add, or domain/user/password directly."""
     return tool_runas(
         _client(), session_ref, command,
         cred_id=cred_id, user=user, domain=domain, password=password,
