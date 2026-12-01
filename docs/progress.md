@@ -1,5 +1,12 @@
 # Progress Log
 
+## 2026-12-01 — Start beacon transport manually by default
+
+- Disabled profile autostart by default; the central WebUI can start and stop
+  the selected profile. Explicit saved or environment autostart settings still apply.
+- Validated settings and profile lifecycle tests and WebUI contracts, including
+  the existing explicit named-tunnel autostart test.
+
 ## 2026-11-26 — Keep shell results with their submitted commands
 
 - Valid WebUI slash commands and Ctrl+Enter executions now reserve command

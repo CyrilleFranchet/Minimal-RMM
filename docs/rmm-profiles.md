@@ -176,10 +176,16 @@ executables. Install trusted profile bundles in `central/profiles/` and build
 the TUN helper inside the workspace when needed. The distributed central image
 does not own the workspace helper.
 
-With `RMM_PROFILE_AUTOSTART=1` (the default), the selected
+Profiles do not start automatically by default. Use **Config → Beacon transport →
+Start profile** in the central WebUI. With `RMM_PROFILE_AUTOSTART=1`, the selected
 `RMM_PROFILE_NAME` starts after the listeners bind. If it is not installed or
 its provider binary is missing, the server remains available on the two local
 listeners and reports the profile error through the log and API.
+
+Existing saved or environment overrides enabling `RMM_PROFILE_AUTOSTART` still
+take precedence. Disable or remove those overrides to use manual startup. Saving
+the setting requires a central service restart; stopping a running profile is a
+separate action in Beacon transport.
 
 Operator controls are available on every surface:
 
@@ -189,8 +195,7 @@ python rmm_cli.py profile start cloudflared
 python rmm_cli.py profile stop
 ```
 
-The WebUI exposes the same controls under **Config → Runtime assets and beacon
-transport**. The API is:
+The WebUI exposes the same controls under **Config → Beacon transport**. The API is:
 
 | Method | Path | Purpose |
 | --- | --- | --- |

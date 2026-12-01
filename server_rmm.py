@@ -7990,7 +7990,7 @@ def run_server(server, args):
         for http_thread in http_threads:
             http_thread.start()
 
-        profile_auto_start = settings_getenv("RMM_PROFILE_AUTOSTART", "1").strip().lower() in {"1", "true", "yes"}
+        profile_auto_start = settings_getenv("RMM_PROFILE_AUTOSTART", "0").strip().lower() in {"1", "true", "yes"}
         if profile_auto_start and args.profile and any(row["name"] == args.profile.strip().lower() for row in server.profile_manager.list()):
             try:
                 server.start_profile(args.profile)

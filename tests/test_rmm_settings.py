@@ -27,6 +27,10 @@ class SettingsTests(unittest.TestCase):
     def store(self, scope="server", environment=None):
         return SettingsStore(self.path, scope, environment=environment or {})
 
+    def test_transport_autostart_defaults_to_disabled(self):
+        rows = {row["key"]: row for row in self.store().snapshot()["settings"]}
+        self.assertFalse(rows["RMM_PROFILE_AUTOSTART"]["value"])
+
     def test_restart_redaction_permissions_and_reset(self):
         store = self.store()
         patch_values = {"RMM_CLOUDFLARE_TOKEN": "never-return-me", "RMM_MAX_BODY_BYTES": 65536}
@@ -200,6 +204,7 @@ time.sleep(60)
             "RMM_PROFILES_DIR": str(bundle.parent), "RMM_CLOUDFLARE_MODE": "named",
             "RMM_CLOUDFLARE_PUBLIC_URL": "https://beacon.example.com",
             "RMM_CLOUDFLARE_TOKEN": "connector-secret", "RMM_RCLONE_MAX_BYTES": 123,
+            "RMM_PROFILE_AUTOSTART": True,
         }})
         env = {key: value for key, value in os.environ.items() if not key.startswith("RMM_")}
         env["RMM_LOG_DIR"] = str(Path(self.temp.name) / "data")

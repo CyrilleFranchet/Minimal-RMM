@@ -73,7 +73,7 @@ FIELDS = {
     "RMM_PROFILES_DIR": field("Transport bundle directory", "Storage paths", scopes=S),
     "RMM_UI_STATE_DB": field("Browser state database", "Storage paths", scopes=S),
     "RMM_PROFILE_NAME": field("Transport profile", "Beacon transport", default="cloudflared", scopes=S),
-    "RMM_PROFILE_AUTOSTART": field("Start transport on boot", "Beacon transport", "boolean", True, scopes=S),
+    "RMM_PROFILE_AUTOSTART": field("Start transport on boot", "Beacon transport", "boolean", False, scopes=S),
     "RMM_BEACON_PUBLIC_URL": field("Static beacon URL fallback", "Beacon transport", scopes=S),
     "RMM_CLOUDFLARE_MODE": field("Cloudflare tunnel mode", "Cloudflare", default="quick", scopes=S, choices=["quick", "named"]),
     "RMM_CLOUDFLARE_PUBLIC_URL": field("Named tunnel public URL", "Cloudflare", scopes=S),

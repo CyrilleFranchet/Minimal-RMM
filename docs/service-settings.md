@@ -190,7 +190,7 @@ locations are supplied by the wrapper, regardless of the schema's empty default.
 | Key | Scope | Type | Default | Meaning |
 | --- | --- | --- | --- | --- |
 | `RMM_PROFILE_NAME` | S | string | `"cloudflared"` | Transport profile |
-| `RMM_PROFILE_AUTOSTART` | S | boolean | `true` | Start transport on boot |
+| `RMM_PROFILE_AUTOSTART` | S | boolean | `false` | Start transport on boot |
 | `RMM_BEACON_PUBLIC_URL` | S | string | `unset` | Static beacon URL fallback |
 
 ## Cloudflare
