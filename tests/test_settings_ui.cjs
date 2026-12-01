@@ -52,6 +52,15 @@ test('workspace flag loads before settings controller', () => {
   assert.ok(html.indexOf('src="workspace-config.js"') < html.indexOf('src="settings.js"'));
 });
 
+test('a saved secret pending restart is not shown as unconfigured', async () => {
+  const ui = fixture({ snapshot: { scope: 'workspace', restart_required: true, settings: [
+    { key: 'RMM_CENTRAL_ADMIN_TOKEN', label: 'Central administrator token', group: 'Connection', type: 'string', secret: true, configured: false, saved: true, restart_required: true, value: null, saved_value: null, source: 'default' },
+  ] } });
+  await ui.click('open');
+  assert.equal(ui.row('RMM_CENTRAL_ADMIN_TOKEN').input.placeholder, 'Saved — restart pending');
+  assert.equal(ui.row('RMM_CENTRAL_ADMIN_TOKEN').input.value, '');
+});
+
 test('closing or changing authentication clears central settings and rejects late responses', async () => {
   let release; const wait = new Promise((resolve) => { release = resolve; });
   const ui = fixture({ workspace: true, wait }); await ui.click('open');

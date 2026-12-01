@@ -51,7 +51,8 @@
       const initial = setting.saved_value !== null && setting.saved_value !== undefined ? setting.saved_value : setting.value;
       if (setting.secret) {
         input.type = "password"; input.value = "";
-        input.placeholder = setting.configured ? "Configured — leave blank to keep" : "Not configured";
+        input.placeholder = setting.saved && setting.restart_required ? "Saved — restart pending" :
+          setting.configured ? "Configured — leave blank to keep" : "Not configured";
         input.autocomplete = "new-password";
       } else if (setting.choices?.length) {
         for (const choice of setting.choices) {
