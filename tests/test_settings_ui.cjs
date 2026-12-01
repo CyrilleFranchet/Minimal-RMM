@@ -93,6 +93,18 @@ test('workspace central settings use a separate endpoint and editor', async () =
   assert.deepEqual(ui.calls.at(-1).body, { settings: { RMM_ASSET_MAX_BYTES: 4096 } });
 });
 
+test('central configuration omits settings shared with the workspace', async () => {
+  const ui = fixture({ workspace: true, snapshot: { scope: 'server', restart_required: false, settings: [
+    { key: 'RMM_CLOUDFLARE_MODE', label: 'Tunnel mode', group: 'Cloudflare', type: 'string', secret: false, value: 'quick', source: 'default', scopes: ['server'] },
+    { key: 'OPENAI_API_KEY', label: 'OpenAI key', group: 'AI', type: 'string', secret: true, configured: false, source: 'default', scopes: ['server', 'workspace'] },
+  ] } });
+  await ui.click('open');
+  const section = ui.elements.get('central-settings-section'); section.open = true; await section.handlers.toggle();
+  const children = ui.elements.get('central-settings-fields').children;
+  assert.equal(children[0].children[2].children[1].id, 'central-setting-RMM_CLOUDFLARE_MODE');
+  assert.equal(children.length, 1);
+});
+
 test('loads owner scope and sends only typed changes with blank secrets untouched', async () => {
   const ui = fixture(); await ui.click('open');
   assert.match(ui.get('scope').textContent, /workspace/);

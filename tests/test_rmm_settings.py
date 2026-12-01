@@ -30,6 +30,8 @@ class SettingsTests(unittest.TestCase):
     def test_transport_autostart_defaults_to_disabled(self):
         rows = {row["key"]: row for row in self.store().snapshot()["settings"]}
         self.assertFalse(rows["RMM_PROFILE_AUTOSTART"]["value"])
+        self.assertEqual(rows["RMM_CLOUDFLARE_MODE"]["scopes"], ("server",))
+        self.assertIn("workspace", rows["OPENAI_API_KEY"]["scopes"])
 
     def test_restart_redaction_permissions_and_reset(self):
         store = self.store()

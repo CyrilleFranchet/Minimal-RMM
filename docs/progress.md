@@ -1,5 +1,10 @@
 # Progress Log
 
+## 2026-12-01 — Clarify central and workspace configuration
+
+- Named the workspace settings section and restricted its central counterpart
+  to central-only settings. Both owners retain their independent values.
+
 ## 2026-12-01 — Central configuration from a workspace
 
 - Added a central settings editor and profile controls in workspace WebUI, using

@@ -100,6 +100,12 @@ settings file. Any operator authenticated to that workspace can then change all
 central settings and start or stop central profiles. Only configure this credential
 in a workspace whose operators should have central administrator access.
 
+In the workspace WebUI, **Workspace configuration** edits that workspace.
+**Central configuration** shows only central-specific settings. Settings with
+both scopes appear in Workspace configuration and edit workspace values only;
+their independent central values remain available through the central settings
+API and direct central WebUI.
+
 Workspace `GET/PATCH /api/v1/central/settings` forwards only to the central
 settings endpoint. Workspace `POST /api/v1/central/profile` forwards only to the
 central profile endpoint. These requests use the administrator token; ordinary

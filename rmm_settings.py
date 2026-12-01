@@ -242,7 +242,7 @@ class SettingsStore:
             value = self.effective.get(key, self.default_value(key))
             baseline = self.effective if key in LIVE_CREDENTIAL_KEYS else self.saved_at_start
             pending = saved.get(key) != baseline.get(key)
-            rows.append({"key": key, **{k: spec[k] for k in ("label", "group", "type", "secret", "choices", "minimum", "maximum")},
+            rows.append({"key": key, **{k: spec[k] for k in ("label", "group", "type", "secret", "choices", "minimum", "maximum", "scopes")},
                          "value": None if spec["secret"] else value,
                          "saved_value": None if spec["secret"] else saved.get(key),
                          "configured": bool(value), "saved": key in saved,

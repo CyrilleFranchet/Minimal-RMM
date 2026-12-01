@@ -32,6 +32,8 @@
     $("fields").replaceChildren();
     const groups = new Map();
     for (const setting of snapshot.settings) {
+      const isShared = central && setting.scopes?.includes("workspace");
+      if (isShared) continue;
       let group = groups.get(setting.group);
       if (!group) {
         group = document.createElement("fieldset");
@@ -81,7 +83,7 @@
       row.append(label, input, help, resetLabel); group.append(row);
       fields.push({ setting, input, reset, initial });
     }
-    $("scope").textContent = `Settings owner: ${snapshot.scope}. Cloudflare settings belong to the central server. Changes apply after restarting ${central ? "the central service" : "this process"}. Environment variables override saved values.`;
+    $("scope").textContent = `These settings apply to ${snapshot.scope === "workspace" ? "this workspace" : "the central server"}. Changes apply after restarting ${central ? "the central service" : "this process"}. Environment variables override saved values.`;
     loaded = true;
     status(snapshot.restart_required ? "Saved changes are pending a process restart." : "Settings loaded.");
   }
@@ -140,6 +142,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    if (!central) document.getElementById("service-settings-title").textContent = window.RMM_WORKSPACE_MODE ? "Workspace configuration" : "Central configuration";
     $("reload").addEventListener("click", load);
     $("save").addEventListener("click", () => perform(async (current) => {
       const values = changes();
