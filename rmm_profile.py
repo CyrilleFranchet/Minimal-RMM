@@ -26,6 +26,24 @@ from urllib.parse import urlsplit
 PROFILE_SCHEMA = "minimal-rmm-profile-v1"
 PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 DEFAULT_PROFILE_TIMEOUT = 30.0
+SAFE_PROFILE_ERRORS = frozenset({
+    "Cloudflared did not establish an edge connection before the timeout",
+    "Cloudflared exited unexpectedly",
+    "Cloudflared executable was not found",
+    "Cannot start Cloudflared or its local readiness endpoint",
+    "Profile configuration must be a JSON object",
+    "RMM_PROFILE_LISTEN_PORT is invalid",
+    "mode must be quick or named",
+    "extra_args must be a string array",
+    "extra_args contains an unsupported option",
+    "extra_args option requires a value",
+    "extra_args contains an invalid value",
+    "extra_args loglevel must not enable debug output",
+    "origin_host must be a hostname or loopback address",
+    "public_url must be an HTTPS origin without credentials, path, query, or fragment",
+    "A tunnel token is required for named mode",
+    "Invalid profile configuration",
+})
 
 
 class ProfileError(RuntimeError):
@@ -210,8 +228,10 @@ class ProfileProcess:
                             self._error = str(exc)
                         self._ready.set()
                     elif event.get("event") == "error":
-                        # Connector error strings may contain provider tokens or URLs.
-                        self._error = "profile runner reported a failure"
+                        # Only known fixed messages are safe to expose publicly.
+                        message = event.get("message")
+                        self._error = (message if isinstance(message, str) and message in SAFE_PROFILE_ERRORS
+                                       else "profile runner reported a failure")
                         self._ready.set()
         except (OSError, ValueError):
             pass

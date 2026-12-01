@@ -65,6 +65,13 @@ class ProfileLifecycleTests(unittest.TestCase):
         self.assertNotIn("private-token", public_output)
         self.assertIn("reported a failure", public_output)
 
+    def test_known_cloudflared_failure_is_reported(self):
+        message = "Cloudflared did not establish an edge connection before the timeout"
+        self.runner(f"import json\nprint(json.dumps({{'event': 'error', 'message': {message!r}}}), flush=True)\n")
+        with self.assertRaises(ProfileError) as failure:
+            self.start()
+        self.assertEqual(str(failure.exception), message)
+
     def test_ready_fields_are_allowlisted_and_hostname_is_derived(self):
         self.runner("import json, time\nprint(json.dumps({'event':'ready','public_url':'https://fake.example/','hostname':'private-token','token':'private-token','config':{'token':'private-token'}}), flush=True)\ntime.sleep(60)\n")
         event = self.start()
