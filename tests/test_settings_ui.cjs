@@ -8,14 +8,15 @@ const root = path.join(__dirname, '..');
 
 function fixture(options = {}) {
   class Element {
-    constructor(tag = '') { this.tag = tag; this.children = []; this.handlers = {}; this.value = ''; this.checked = false; this.classList = { toggle() {}, remove() {} }; }
+    constructor(tag = '') { this.tag = tag; this.children = []; this.handlers = {}; this.value = ''; this.checked = false; const classes = new Set(); this.classList = { toggle() {}, add: (v) => classes.add(v), remove: (v) => classes.delete(v), contains: (v) => classes.has(v) }; }
     append(...children) { this.children.push(...children); }
     replaceChildren(...children) { this.children = children; }
     addEventListener(name, callback) { this.handlers[name] = callback; }
     setAttribute(name, value) { this[name] = value; }
   }
   const html = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
-  const elements = new Map([...html.matchAll(/id="((?:service|central)-settings-[^"]+|config-toggle-btn|ui-config-dialog)"/g)].map((match) => [match[1], new Element()]));
+  const elements = new Map([...html.matchAll(/id="((?:service|central)-settings-[^"]+|config-toggle-btn|ui-config-dialog|beacon-section)"/g)].map((match) => [match[1], new Element()]));
+  elements.get('beacon-section').classList.add('hidden');
   const calls = []; const ready = [];
   let snapshot = structuredClone(options.snapshot || { scope: 'workspace', restart_required: false, settings: [
     { key: 'RMM_ASSET_MAX_BYTES', label: 'Asset limit', group: 'Limits', type: 'integer', secret: false, value: 1024, saved_value: null, source: 'default', restart_required: false },
@@ -93,6 +94,20 @@ test('workspace central settings use a separate endpoint and editor', async () =
   assert.deepEqual(ui.calls.at(-1).body, { settings: { RMM_ASSET_MAX_BYTES: 4096 } });
 });
 
+test('profile controls require successful central settings access', async () => {
+  const ui = fixture({ workspace: true, fail: true, snapshot: { scope: 'server', restart_required: false, settings: [] } });
+  const section = ui.elements.get('central-settings-section');
+  const beacon = ui.elements.get('beacon-section');
+  assert.ok(section.children.includes(beacon));
+  section.open = true; await section.handlers.toggle();
+  assert.equal(beacon.classList.contains('hidden'), true);
+  ui.options.fail = false;
+  await section.handlers.toggle();
+  assert.equal(beacon.classList.contains('hidden'), false);
+  ui.win.resetRmmCentralSettings();
+  assert.equal(beacon.classList.contains('hidden'), true);
+});
+
 test('central configuration omits settings shared with the workspace', async () => {
   const ui = fixture({ workspace: true, snapshot: { scope: 'server', restart_required: false, settings: [
     { key: 'RMM_CLOUDFLARE_MODE', label: 'Tunnel mode', group: 'Cloudflare', type: 'string', secret: false, value: 'quick', source: 'default', scopes: ['server'] },
@@ -105,6 +120,16 @@ test('central configuration omits settings shared with the workspace', async () 
   assert.equal(children.length, 1);
 });
 
+test('unsaved tunnel mode changes block a profile start until settings are saved', async () => {
+  const ui = fixture({ workspace: true, snapshot: { scope: 'server', restart_required: false, settings: [
+    { key: 'RMM_CLOUDFLARE_MODE', label: 'Tunnel mode', group: 'Cloudflare', type: 'string', secret: false, value: 'quick', source: 'default', scopes: ['server'], choices: ['quick', 'named'] },
+  ] } });
+  const section = ui.elements.get('central-settings-section'); section.open = true; await section.handlers.toggle();
+  assert.equal(ui.win.rmmCloudflareSettingsDirty(), false);
+  ui.elements.get('central-settings-fields').children[0].children[2].children[1].value = 'named';
+  assert.equal(ui.win.rmmCloudflareSettingsDirty(), true);
+});
+
 test('loads owner scope and sends only typed changes with blank secrets untouched', async () => {
   const ui = fixture(); await ui.click('open');
   assert.match(ui.get('scope').textContent, /workspace/);
@@ -115,7 +140,7 @@ test('loads owner scope and sends only typed changes with blank secrets untouche
   ui.row('RMM_AI_USE_MCP').input.checked = false;
   await ui.click('save');
   assert.deepEqual(ui.calls.at(-1).body, { settings: { RMM_ASSET_MAX_BYTES: 2048, RMM_AI_USE_MCP: false } });
-  assert.match(ui.get('status').textContent, /Restart/);
+  assert.match(ui.get('status').textContent, /restart/i);
 });
 
 test('secret replacement and JSON credentials are write-only; reset sends null', async () => {

@@ -83,8 +83,9 @@ A `null` removes a saved override. Secret fields are write-only in the API.
 Files have owner-only permissions; secrets are not encrypted at rest. Store
 private backups with the owner subtree. Stop/restart the affected service
 through the wrapper after startup-setting changes. Those settings keep their
-startup values until restart. The four managed BloodHound credential fields
-are the exception: they refresh immediately so password changes and token
+startup values until restart. Cloudflare connector settings refresh on save and
+apply the next time a profile starts. The four managed BloodHound credential fields
+also refresh immediately so password changes and token
 recovery work without restarting the workspace. Their provenance and restart
 flags reflect the active credentials; explicit environment overrides still win.
 Re-run `run --docker` after listener changes to regenerate container mappings.

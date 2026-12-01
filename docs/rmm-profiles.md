@@ -92,8 +92,8 @@ agent plugins, AI skills, and rclone files.
 
 ## Cloudflared profile
 
-Select Quick or Named in central service settings. Save the configuration and
-restart the central service before starting the profile. The external profile
+Select Quick or Named in central service settings. Save the configuration, then
+start the profile to apply it; starting replaces an existing connector. The external profile
 bundle must also be updated; updating only Minimal-RMM does not update a bundle
 already copied into the profile store. No agent DLL rebuild is needed.
 
@@ -171,7 +171,7 @@ ingress is managed in Cloudflare. See Cloudflare's
 and [token documentation](https://developers.cloudflare.com/tunnel/reference/tunnel-tokens/).
 
 A named hostname remains stable across connector restarts. Rotating the token
-requires saving the replacement and restarting the central service. The secret
+requires saving the replacement and restarting the profile. The secret
 is not returned by settings/status APIs.
 
 ## Startup and operations
@@ -182,8 +182,9 @@ executables. Install trusted profile bundles in `central/profiles/` and build
 the TUN helper inside the workspace when needed. The distributed central image
 does not own the workspace helper.
 
-Profiles do not start automatically by default. Use **Config → Beacon transport →
-Start profile** in the WebUI. With `RMM_PROFILE_AUTOSTART=1`, the selected
+Profiles do not start automatically by default. Use **Config → Central configuration →
+Beacon transport → Start profile** in the WebUI. Profile controls appear after
+central administrator access is verified. With `RMM_PROFILE_AUTOSTART=1`, the selected
 `RMM_PROFILE_NAME` starts after the listeners bind. If it is not installed or
 its provider binary is missing, the server remains available on the two local
 listeners and reports the profile error through the log and API.
@@ -191,7 +192,7 @@ listeners and reports the profile error through the log and API.
 Existing saved or environment overrides enabling `RMM_PROFILE_AUTOSTART` still
 take precedence. Disable or remove those overrides to use manual startup. Saving
 the setting requires a central service restart; stopping a running profile is a
-separate action in Beacon transport.
+separate action in Central configuration → Beacon transport.
 
 Operator controls are available on every surface:
 
@@ -201,7 +202,7 @@ python rmm_cli.py profile start cloudflared
 python rmm_cli.py profile stop
 ```
 
-The WebUI exposes the same controls under **Config → Beacon transport**. The API is:
+The WebUI exposes the same controls under **Config → Central configuration → Beacon transport**. The API is:
 
 | Method | Path | Purpose |
 | --- | --- | --- |

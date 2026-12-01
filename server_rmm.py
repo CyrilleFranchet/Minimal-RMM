@@ -1601,15 +1601,17 @@ class RMMServer:
             raise ProfileConfigError("profile config must be a JSON object")
         config = {}
         if name == "cloudflared":
-            for key, setting in {
+            mapping = {
                 "mode": "RMM_CLOUDFLARE_MODE", "public_url": "RMM_CLOUDFLARE_PUBLIC_URL",
                 "token": "RMM_CLOUDFLARE_TOKEN", "binary": "RMM_CLOUDFLARE_BINARY",
                 "origin_host": "RMM_CLOUDFLARE_ORIGIN_HOST",
-            }.items():
-                value = settings_getenv(setting, "").strip()
+            }
+            values = self.settings.effective_values({*mapping.values(), "CLOUDFLARED_BIN"})
+            for key, setting in mapping.items():
+                value = str(values.get(setting, "")).strip()
                 if value:
                     config[key] = value
-            config.setdefault("binary", settings_getenv("CLOUDFLARED_BIN", "cloudflared"))
+            config.setdefault("binary", str(values.get("CLOUDFLARED_BIN") or "").strip() or "cloudflared")
         config.update(overrides or {})
         if name == "cloudflared":
             for key in ("mode", "public_url", "token", "binary", "origin_host"):

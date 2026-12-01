@@ -216,8 +216,12 @@
   }
 
   async function startProfile() {
-    const context = connectionContext();
     const name = $("#asset-profile-name")?.value.trim() || "cloudflared";
+    if (name.toLowerCase() === "cloudflared" && window.rmmCloudflareSettingsDirty?.()) {
+      setText("#asset-profile-status", "Save or reload Cloudflare settings before starting the profile.", true);
+      return;
+    }
+    const context = connectionContext();
     const result = await api()(window.RMM_WORKSPACE_MODE ? "/central/profile" : "/profile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-12-01 — Apply Cloudflare settings on profile start
+
+- Refresh Cloudflare connector settings after saving; the next profile start
+  replaces the running connector without restarting the central service.
+- Preserve environment precedence and validate Quick-to-Named switching over
+  the workspace and central APIs with a fake connector.
+- Moved profile controls inside Central configuration and show them only after
+  central administrator access succeeds; server-side authorization remains required.
+
 ## 2026-12-01 — Clarify central and workspace configuration
 
 - Named the workspace settings section and restricted its central counterpart

@@ -9,7 +9,10 @@
 
   function reset() {
     epoch += 1; loaded = false; busy = false; fields = [];
-    if (central) document.getElementById("central-settings-section").open = false;
+    if (central) {
+      document.getElementById("central-settings-section").open = false;
+    }
+    if (central || !window.RMM_WORKSPACE_MODE) document.getElementById("beacon-section").classList.add("hidden");
     $("fields").replaceChildren(); $("fields").disabled = true;
     $("save").disabled = true; $("add-credential").disabled = true;
     $("credential-key").value = ""; $("credential-value").value = "";
@@ -41,7 +44,7 @@
         group.append(legend); groups.set(setting.group, group); $("fields").append(group);
         if (setting.group === "Cloudflare") {
           const guidance = document.createElement("p"); guidance.className = "ai-hint";
-          guidance.textContent = "For a named tunnel, first create a remotely managed tunnel and published hostname route in Cloudflare. Point the route to the beacon listener reachable from cloudflared (normally http://127.0.0.1:8081), then select named and enter the HTTPS public URL and tunnel connector token below. Save and restart the central service. Connector readiness does not verify DNS or the published route.";
+          guidance.textContent = "Create a remotely managed tunnel and published hostname route in Cloudflare. Point the route to the beacon listener reachable from cloudflared (normally http://127.0.0.1:8081), then select named and enter the HTTPS public URL and tunnel connector token. Save, then start the profile under Beacon transport below to apply these settings. Starting replaces any running profile. Connector readiness does not verify DNS or the published route.";
           group.append(guidance);
         }
       }
@@ -83,8 +86,9 @@
       row.append(label, input, help, resetLabel); group.append(row);
       fields.push({ setting, input, reset, initial });
     }
-    $("scope").textContent = `These settings apply to ${snapshot.scope === "workspace" ? "this workspace" : "the central server"}. Changes apply after restarting ${central ? "the central service" : "this process"}. Environment variables override saved values.`;
+    $("scope").textContent = snapshot.scope === "workspace" ? "These settings apply to this workspace. Changes can require a workspace restart. Environment variables override saved values." : "These settings apply to the central server. Cloudflare settings apply on the next profile start; other settings can require a central service restart. Environment variables override saved values.";
     loaded = true;
+    if (snapshot.scope === "server") document.getElementById("beacon-section").classList.remove("hidden");
     status(snapshot.restart_required ? "Saved changes are pending a process restart." : "Settings loaded.");
   }
 
@@ -121,6 +125,13 @@
     return result;
   }
 
+  function cloudflareChangesPending() {
+    if (busy || !loaded) return true;
+    return fields.some(({ setting, input, reset, initial }) =>
+      setting.group === "Cloudflare" && (reset.checked ||
+        (setting.secret ? input.value !== "" : input.value !== String(initial ?? ""))));
+  }
+
   async function perform(action) {
     if (busy) return;
     const operationEpoch = epoch;
@@ -148,7 +159,8 @@
       const values = changes();
       if (!Object.keys(values).length) { status("No changes to save."); return; }
       status("Saving settings…"); const snapshot = await request("PATCH", values); if (!current()) return; render(snapshot);
-      status(`Settings saved. Restart ${central ? "the central service" : "this process"} to apply changes; environment overrides still take precedence.`);
+      const tunnelHint = snapshot.scope === "server" ? " Cloudflare settings apply on the next profile start." : "";
+      status(snapshot.restart_required ? `Settings saved. Some changes require restarting ${central ? "the central service" : "this process"}.${tunnelHint}` : `Settings saved.${tunnelHint} Environment overrides still take precedence.`);
     }));
     $("add-credential").addEventListener("click", () => perform(async (current) => {
       if (Object.keys(changes()).length) throw new Error("Save or reload your other settings before adding a credential.");
@@ -166,9 +178,16 @@
     else document.getElementById("config-toggle-btn").addEventListener("click", load);
     if (central) document.getElementById("ui-config-dialog").addEventListener("close", reset);
   });
- if (central) window.resetRmmCentralSettings = reset;
+ if (central || !window.RMM_WORKSPACE_MODE) {
+   window.resetRmmCentralSettings = reset;
+   window.rmmCloudflareSettingsDirty = cloudflareChangesPending;
+ }
  }
  controller("service-settings", "/settings", false);
+ document.addEventListener("DOMContentLoaded", () => {
+   const owner = window.RMM_WORKSPACE_MODE ? "central-settings-section" : "service-settings-section";
+   document.getElementById(owner).append(document.getElementById("beacon-section"));
+ });
  if (window.RMM_WORKSPACE_MODE) {
    document.addEventListener("DOMContentLoaded", () => document.getElementById("central-settings-section").classList.remove("hidden"));
    controller("central-settings", "/central/settings", true);

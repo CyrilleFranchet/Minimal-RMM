@@ -233,7 +233,7 @@ The server defaults to administration port `8080` and beacon port `8081`.
 Install the Cloudflared profile from
 [`Minimal-RMM-profiles`](https://github.com/CyrilleFranchet/Minimal-RMM-profiles)
 under `RMM_PROFILES_DIR`, make `cloudflared` available in the server
-environment. Start the profile from **Config → Beacon transport** in the WebUI.
+environment. Start the profile from **Config → Central configuration → Beacon transport** in the WebUI.
 The profile forwards traffic to the beacon port and publishes its URL through
 `profile status` and the WebUI. To start it automatically instead, explicitly
 enable `RMM_PROFILE_AUTOSTART` in central service settings.

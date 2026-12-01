@@ -476,7 +476,7 @@
       <nav id="ui-config-nav" class="ui-config-nav" aria-label="Jump to a configuration section"></nav>
       <details class="asset-manager" id="service-settings-section">
         <summary id="service-settings-title">Service settings</summary>
-        <p id="service-settings-scope" class="ai-hint">Settings belong to the connected server or workspace. Cloudflare settings belong to the central server. Saving requires a process restart; environment variables take precedence.</p>
+        <p id="service-settings-scope" class="ai-hint">Settings belong to the connected server or workspace. Some settings require a process restart; environment variables take precedence.</p>
         <p class="ai-hint">Credentials are write-only. Leave password fields blank to keep them, or remove a saved override explicitly. These settings are separate from browser configuration exports.</p>
         <fieldset id="service-settings-fields" disabled><legend class="sr-only">Service settings fields</legend></fieldset>
         <div class="embedding-actions">
@@ -499,7 +499,7 @@
         <p id="central-settings-scope" class="ai-hint">Central settings require a central administrator token configured in workspace service settings and a workspace restart.</p>
         <p class="ai-hint">These settings control the central server. Settings also available on the workspace appear in Workspace configuration.</p>
         <p class="ai-hint">All authenticated operators of this workspace can administer central settings and transport when this credential is configured. Protect the workspace login and connection to central.</p>
-        <p class="ai-hint">Central credentials are write-only. Saving changes requires a central service restart.</p>
+        <p class="ai-hint">Central credentials are write-only. Cloudflare changes apply on the next profile start; other settings can require a central service restart.</p>
         <fieldset id="central-settings-fields" disabled><legend class="sr-only">Central settings fields</legend></fieldset>
         <div class="embedding-actions">
           <button type="button" id="central-settings-save" disabled>Save settings</button>
@@ -563,7 +563,7 @@
         <p id="asset-status" class="ui-config-status" role="status" aria-live="polite"></p>
         <div id="asset-list" class="asset-list"><p class="ai-hint">Connect to load managed assets.</p></div>
       </details>
-      <details class="asset-manager" id="beacon-section">
+      <details class="asset-manager hidden" id="beacon-section">
         <summary>Beacon transport</summary>
         <p class="ai-hint">Start the selected profile here after the central server is running. Automatic startup is optional in central service settings.</p>
         <div class="asset-transport-row">

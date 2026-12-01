@@ -29,10 +29,24 @@ class CentralAdministrationIntegrationTests(unittest.TestCase):
                 listener.close()
             central_file = root / 'central.json'
             workspace_file = root / 'workspace.json'
+            profile = root / 'profiles' / 'cloudflared'
+            profile.mkdir(parents=True)
+            (profile / 'profile.json').write_text(json.dumps({
+                'schema': 'minimal-rmm-profile-v1', 'name': 'cloudflared', 'version': 'test',
+                'entrypoint': 'runner.py', 'command': [sys.executable, '{entrypoint}'],
+            }))
+            (profile / 'runner.py').write_text('''
+import json, os, time
+config = json.loads(os.environ['RMM_PROFILE_CONFIG_JSON'])
+url = config['public_url'] if config.get('mode') == 'named' and config.get('token') == 'tunnel-secret' else 'https://quick.trycloudflare.com'
+print(json.dumps({'event': 'ready', 'public_url': url}), flush=True)
+time.sleep(60)
+''')
             SettingsStore(central_file, 'server', environment={}).update({'settings': {
                 'RMM_ADMIN_PORT': admin, 'RMM_BEACON_PORT': beacon,
                 'RMM_API_TOKEN': 'central-admin', 'RMM_BEACON_SECRET': 'beacon-secret',
                 'RMM_WORKSPACES': {'alice': 'workspace-secret'}, 'RMM_PROFILE_AUTOSTART': False,
+                'RMM_PROFILES_DIR': str(profile.parent),
             }})
             SettingsStore(workspace_file, 'workspace', environment={}).update({'settings': {
                 'RMM_C2_URL': f'http://127.0.0.1:{admin}', 'RMM_WORKSPACE_ID': 'alice',
@@ -43,11 +57,11 @@ class CentralAdministrationIntegrationTests(unittest.TestCase):
             env['RMM_LOG_DIR'] = str(root / 'logs')
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-            def request(port, path, token, body=None):
+            def request(port, path, token, body=None, method=None):
                 data = None if body is None else json.dumps(body).encode()
                 req = urllib.request.Request(f'http://127.0.0.1:{port}/api/v1/{path}', data=data,
                     headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
-                    method='PATCH' if body is not None else 'GET')
+                    method=method or ('PATCH' if body is not None else 'GET'))
                 with opener.open(req, timeout=3) as response:
                     return json.load(response)
 
@@ -72,6 +86,8 @@ class CentralAdministrationIntegrationTests(unittest.TestCase):
                                 self.fail('services did not become ready: ' + output.read())
                             time.sleep(.1)
                     self.assertEqual(central['scope'], 'server')
+                    quick = request(workspace, 'central/profile', 'local-secret', {'name': 'cloudflared'}, 'POST')
+                    self.assertIn('quick.trycloudflare.com', json.dumps(quick))
                     with self.assertRaises(urllib.error.HTTPError) as error:
                         request(workspace, 'central/settings', 'wrong-token')
                     self.assertEqual(error.exception.code, 401)
@@ -80,11 +96,26 @@ class CentralAdministrationIntegrationTests(unittest.TestCase):
                     try:
                         status, _, _ = upstream.request('GET', '/api/v1/settings', admin_token='wrong-admin')
                         self.assertEqual(status, 401)
+                        status, _, _ = upstream.request('POST', '/api/v1/profile', {'stop': True})
+                        self.assertEqual(status, 403)
                     finally:
                         upstream.close()
+                    request(workspace, 'central/settings', 'local-secret', {'settings': {'RMM_CLOUDFLARE_MODE': 'named'}})
+                    with self.assertRaises(urllib.error.HTTPError) as invalid:
+                        request(workspace, 'central/profile', 'local-secret', {'name': 'cloudflared'}, 'POST')
+                    self.assertEqual(invalid.exception.code, 400)
+                    invalid.exception.close()
+                    running = request(workspace, 'transport', 'local-secret')
+                    self.assertIn('quick.trycloudflare.com', json.dumps(running))
                     result = request(workspace, 'central/settings', 'local-secret', {'settings': {
-                        'RMM_CLOUDFLARE_MODE': 'named', 'RMM_CLOUDFLARE_TOKEN': 'tunnel-secret'}})
+                        'RMM_CLOUDFLARE_MODE': 'named', 'RMM_CLOUDFLARE_TOKEN': 'tunnel-secret',
+                        'RMM_CLOUDFLARE_PUBLIC_URL': 'https://beacon.example.com'}})
                     self.assertNotIn('tunnel-secret', json.dumps(result))
+                    rows = {row['key']: row for row in result['settings']}
+                    self.assertFalse(rows['RMM_CLOUDFLARE_MODE']['restart_required'])
+                    named = request(workspace, 'central/profile', 'local-secret', {'name': 'cloudflared'}, 'POST')
+                    self.assertIn('https://beacon.example.com', json.dumps(named))
+                    self.assertNotIn('tunnel-secret', json.dumps(named))
                     saved = json.loads(central_file.read_text())['settings']
                     self.assertEqual(saved['RMM_CLOUDFLARE_MODE'], 'named')
                     self.assertEqual(saved['RMM_CLOUDFLARE_TOKEN'], 'tunnel-secret')

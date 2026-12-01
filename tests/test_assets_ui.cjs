@@ -42,6 +42,14 @@ test('profile controls use central proxy only from workspace', async () => {
   }
 });
 
+test('unsaved Cloudflare settings prevent starting the profile', async () => {
+  const ui = fixture(() => { throw new Error('Must not submit'); }, true);
+  ui.window.rmmCloudflareSettingsDirty = () => true;
+  await ui.click('#asset-profile-start');
+  assert.equal(ui.calls.length, 0);
+  assert.match(ui.get('#asset-profile-status').textContent, /Save or reload Cloudflare settings/);
+});
+
 test('profile start and stop failures remain visible after transport refresh', async () => {
   for (const action of ['start', 'stop']) {
     const ui = fixture((url) => url === '/profile'

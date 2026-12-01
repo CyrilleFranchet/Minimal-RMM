@@ -79,6 +79,20 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(row['restart_required'])
         self.assertEqual(row['source'], 'environment')
 
+    def test_cloudflare_settings_apply_without_restart_and_keep_override_precedence(self):
+        store = self.store('server', {'RMM_CLOUDFLARE_MODE': 'quick'})
+        snapshot = store.update({'settings': {
+            'RMM_CLOUDFLARE_MODE': 'named', 'RMM_CLOUDFLARE_PUBLIC_URL': 'https://beacon.example.com',
+            'RMM_CLOUDFLARE_TOKEN': 'connector-secret', 'RMM_MAX_BODY_BYTES': 65536}})
+        rows = {row['key']: row for row in snapshot['settings']}
+        self.assertEqual(store.effective_values(['RMM_CLOUDFLARE_MODE'])['RMM_CLOUDFLARE_MODE'], 'quick')
+        self.assertTrue(rows['RMM_CLOUDFLARE_MODE']['restart_required'])
+        self.assertFalse(rows['RMM_CLOUDFLARE_TOKEN']['restart_required'])
+        self.assertTrue(rows['RMM_MAX_BODY_BYTES']['restart_required'])
+        self.assertNotIn('connector-secret', json.dumps(snapshot))
+        store.update({'settings': {'RMM_CLOUDFLARE_TOKEN': None}})
+        self.assertNotIn('RMM_CLOUDFLARE_TOKEN', store.effective)
+
     def test_invalid_patch_is_atomic_and_wrong_scope_refused(self):
         store = self.store()
         store.update({"settings": {"RMM_MAX_BODY_BYTES": 65536}})

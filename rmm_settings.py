@@ -2,7 +2,7 @@
 
 Executable entry points call bootstrap before importing application modules.
 API writes affect the next process start, except managed BloodHound
-credentials, which refresh immediately for bootstrap and recovery.
+credentials and Cloudflare connector settings, which refresh immediately.
 No configuration values are injected into os.environ.
 """
 from __future__ import annotations
@@ -31,6 +31,11 @@ LIVE_CREDENTIAL_KEYS = frozenset({
     'RMM_BLOODHOUND_TOKEN_ID', 'RMM_BLOODHOUND_TOKEN_KEY',
     'RMM_BLOODHOUND_ADMIN_PASSWORD', 'RMM_BLOODHOUND_PENDING_PASSWORD',
 })
+LIVE_CLOUDFLARE_KEYS = frozenset({
+    'RMM_CLOUDFLARE_MODE', 'RMM_CLOUDFLARE_PUBLIC_URL', 'RMM_CLOUDFLARE_TOKEN',
+    'RMM_CLOUDFLARE_BINARY', 'RMM_CLOUDFLARE_ORIGIN_HOST', 'CLOUDFLARED_BIN',
+})
+LIVE_SETTINGS_KEYS = LIVE_CREDENTIAL_KEYS | LIVE_CLOUDFLARE_KEYS
 
 
 def field(label, group, kind="string", default="", *, scopes=("server", "workspace"), secret=False,
@@ -193,7 +198,7 @@ def _decode_environment(key, raw, scope):
 
 
 class SettingsStore:
-    """Atomic configuration plus startup settings and live CE credentials."""
+    """Atomic configuration plus startup settings and selected live settings."""
 
     def __init__(self, path, scope, *, environment=None):
         if scope not in ALL:
@@ -240,7 +245,7 @@ class SettingsStore:
         for key in sorted(keys):
             spec = definition(key, self.scope)
             value = self.effective.get(key, self.default_value(key))
-            baseline = self.effective if key in LIVE_CREDENTIAL_KEYS else self.saved_at_start
+            baseline = self.effective if key in LIVE_SETTINGS_KEYS else self.saved_at_start
             pending = saved.get(key) != baseline.get(key)
             rows.append({"key": key, **{k: spec[k] for k in ("label", "group", "type", "secret", "choices", "minimum", "maximum", "scopes")},
                          "value": None if spec["secret"] else value,
@@ -268,8 +273,13 @@ class SettingsStore:
         }
         return defaults.get(key, definition(key, self.scope)["default"])
 
+    def effective_values(self, keys):
+        """Capture a consistent set of runtime settings for a profile start."""
+        with _LOCK:
+            return {key: self.effective.get(key, self.environment.get(key, "")) for key in keys}
+
     def update(self, payload):
-        """Save a validated patch; refresh only managed CE credentials live."""
+        """Save a validated patch and refresh explicitly live settings."""
         if self.path is None:
             raise SettingsError("internal client configuration is read-only")
         if not isinstance(payload, dict) or set(payload) != {"settings"} or not isinstance(payload["settings"], dict):
@@ -300,9 +310,8 @@ class SettingsStore:
             finally:
                 if os.path.exists(temp):
                     os.unlink(temp)
-            # CE recovery needs fresh credentials, while unrelated settings
-            # retain the same restart boundary as their initialized consumers.
-            for key in LIVE_CREDENTIAL_KEYS & patch.keys():
+            # Only explicitly live settings change without restarting the owner.
+            for key in LIVE_SETTINGS_KEYS & patch.keys():
                 if key in self.overrides:
                     self.effective[key] = self.overrides[key]
                 elif key in saved:
