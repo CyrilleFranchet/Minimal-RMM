@@ -9,6 +9,7 @@ function fixture() {
   let current = true, resolve;
   const pending = new Promise(r => { resolve = r; });
   const context = vm.createContext({
+    state: { echoedCommands: new Set() }, setTimeout() {},
     SHELL_META_COMMANDS: ['whoami'], parseShellWords: text => text.trim().split(/\s+/),
     appendShellEcho() {}, appendShellError: text => errors.push(text),
     api: async (path, options) => {

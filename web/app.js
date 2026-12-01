@@ -3234,6 +3234,10 @@ async function dispatchShellMetaCommand(cmd, target = captureShellTarget()) {
     if (commandBlock && !eventCommand && !options) {
       state.pendingCommandBlocks = state.pendingCommandBlocks.filter((block) => block !== commandBlock);
     }
+    if (eventCommand) {
+      state.echoedCommands.add(eventCommand);
+      setTimeout(() => state.echoedCommands.delete(eventCommand), 120000);
+    }
     echoed = true;
   };
   const writeLine = (kind, html) => {
@@ -3257,8 +3261,11 @@ async function dispatchShellMetaCommand(cmd, target = captureShellTarget()) {
       appendShellEcho(cmd);
       echoed = true;
     }
-    if (commandBlock) writeLine("error", escapeHtml(message));
-    else appendShellError(message);
+    if (commandBlock) {
+      writeLine("error", escapeHtml(message));
+      // A busy session rejected the request before it could queue a command.
+      if (message === "session_busy") commandBlock.filled = true;
+    } else appendShellError(message);
   };
   const showQueueError = (message) => {
     showError(message);
