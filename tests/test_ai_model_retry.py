@@ -37,7 +37,7 @@ class ModelRetryTests(unittest.TestCase):
                 self.assertIn('verified result', str(bodies[2]))
 
     def test_exhaustion_and_non_timeout_errors(self):
-        for cause, expected in ((TimeoutError(), 3), (urllib.error.URLError(TimeoutError()), 3), (ValueError('bad JSON'), 1), (urllib.error.HTTPError('url', 401, 'unauthorized', {}, None), 1)):
+        for cause, expected in ((TimeoutError(), 3), (urllib.error.URLError(TimeoutError()), 3), (urllib.error.HTTPError('url', 520, 'server error', {}, None), 3), (ValueError('bad JSON'), 1), (urllib.error.HTTPError('url', 401, 'unauthorized', {}, None), 1)):
             error = RuntimeError('failure')
             error.__cause__ = cause
             with self.subTest(cause=type(cause).__name__), patch('rmm_ai._json_request', side_effect=error) as request, patch('rmm_ai.asyncio.sleep', new_callable=AsyncMock):

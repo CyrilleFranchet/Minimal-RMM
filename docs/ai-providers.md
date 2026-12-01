@@ -132,3 +132,5 @@ exact request-size accounting. UI checks verify numeric diagnostics and exclusio
 of arbitrary provider text. No provider credentials, live target commands, or
 PCAP capture are used in these tests. A sufficient output allowance for the
 operator's particular live model/task still needs to be configured separately.
+
+Model requests retry transient HTTP 5xx responses and transport timeouts up to two times, preserving the current conversation and completed tool results. If retries are exhausted, the job reports the provider error.

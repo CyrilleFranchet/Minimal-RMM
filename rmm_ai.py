@@ -276,7 +276,7 @@ def _append_task_timing(result: dict, started_at: datetime, completed_at: dateti
 
 
 async def _model_request(url, headers, body, *, progress, round_number):
-    """Retry only transport timeouts, preserving the current model request."""
+    """Retry transient model failures, preserving the current request."""
     for attempt in range(3):
         if attempt and progress:
             progress({"phase": "model", "round": round_number, "status": "retrying"})
@@ -284,9 +284,13 @@ async def _model_request(url, headers, body, *, progress, round_number):
             return _json_request(url, headers, body)
         except RuntimeError as exc:
             cause = exc.__cause__
-            if isinstance(cause, urllib.error.URLError):
-                cause = cause.reason
-            if not isinstance(cause, TimeoutError) or attempt == 2:
+            if isinstance(cause, urllib.error.HTTPError):
+                retryable = 500 <= cause.code <= 599
+            else:
+                if isinstance(cause, urllib.error.URLError):
+                    cause = cause.reason
+                retryable = isinstance(cause, TimeoutError)
+            if not retryable or attempt == 2:
                 raise
             if progress:
                 progress({"phase": "model", "round": round_number, "status": "retry_wait"})
