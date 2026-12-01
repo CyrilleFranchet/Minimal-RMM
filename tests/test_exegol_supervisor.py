@@ -70,10 +70,10 @@ class SupervisorTests(unittest.TestCase):
         self.source = module.REMOTE_SOURCE.replace(
             "ROOT = Path('/var/tmp') / ('minimal-rmm-executions-' + str(os.getuid()))",
             'ROOT = Path(' + repr(str(self.remote_root)) + ')')
-        if not hasattr(os, 'waitid'):
-            # macOS Python omits waitid; exercise the remaining real subprocess
-            # protocol with a fixture-only shim. Linux retains the production
-            # unreaped-child identity guarantee and group-completion test below.
+        if sys.platform == 'darwin':
+            # Use a fixture-only shim on macOS, where this test environment
+            # cannot signal a process group even when Python exposes waitid.
+            # Linux retains the production unreaped-child identity guarantee.
             self.source = self.source.replace(
                 'os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)',
                 'process.poll()')
@@ -261,7 +261,8 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(result['error'], 'output_limit_exceeded')
         self.assertEqual(result['output_bytes'], 1024)
 
-    @unittest.skipUnless(hasattr(os, 'waitid'), 'Linux unreaped-child process-group contract')
+    @unittest.skipUnless(sys.platform.startswith('linux') and hasattr(os, 'waitid'),
+                         'Linux unreaped-child process-group contract')
     def test_background_descendant_cannot_write_after_completion(self):
         marker = self.root / 'late-marker'
         self.request('start', command='(sleep 1; touch ' + shlex.quote(str(marker)) + ') & exit 0')
