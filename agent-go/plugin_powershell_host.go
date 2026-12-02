@@ -193,3 +193,62 @@ public static class P {
 `)
 	return script.String()
 }
+
+// pluginPowershellLibraryHostScript renders the PowerShell child that loads
+// a staged plugin DLL through the Windows loader (LoadLibraryExW) and
+// invokes the named export. This path supports plugins that require CRT
+// initialization, TLS callbacks, or other Windows loader features that the
+// manual C# mapper cannot provide. The DLL path and export name ride
+// single-quoted literals and are validated before rendering. Input arrives
+// on stdin as plain text (not the length-prefixed frame used by the manual
+// mapper) since the DLL is already on disk.
+func pluginPowershellLibraryHostScript(exportName, dllPath string) string {
+	var script strings.Builder
+	fmt.Fprintf(&script, "$ErrorActionPreference = 'Stop'\n")
+	fmt.Fprintf(&script, "$exportName = '%s'\n", powerShellSingleQuote(exportName))
+	fmt.Fprintf(&script, "$dllPath = '%s'\n", powerShellSingleQuote(dllPath))
+	script.WriteString(`try {
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+public static class PLib {
+    [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr LoadLibraryExW(string path, IntPtr hFile, uint flags);
+    [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Ansi)]
+    static extern IntPtr GetProcAddress(IntPtr module, string name);
+    delegate int RunExport(IntPtr input, IntPtr output, int outputCap);
+    public static string Invoke(string dllPath, string export, int cap) {
+        const uint LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR = 0x100;
+        const uint LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x800;
+        IntPtr m = LoadLibraryExW(dllPath, IntPtr.Zero, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (m == IntPtr.Zero) throw new Exception("LoadLibraryExW failed: " + Marshal.GetLastWin32Error());
+        IntPtr proc = GetProcAddress(m, export);
+        if (proc == IntPtr.Zero) throw new Exception("export " + export + " not found: " + Marshal.GetLastWin32Error());
+        RunExport run = (RunExport)Marshal.GetDelegateForFunctionPointer(proc, typeof(RunExport));
+        string input = Console.In.ReadToEnd();
+        IntPtr inputPtr = Marshal.StringToHGlobalAnsi(input);
+        IntPtr outputPtr = Marshal.AllocHGlobal(cap);
+        try {
+            byte[] zeroed = new byte[cap];
+            Marshal.Copy(zeroed, 0, outputPtr, cap);
+            int code = run(inputPtr, outputPtr, cap);
+            string result = Marshal.PtrToStringAnsi(outputPtr);
+            if (code != 0) throw new Exception("plugin export " + export + " failed with code " + code + (string.IsNullOrEmpty(result) ? "" : ": " + result));
+            return result;
+        } finally {
+            Marshal.FreeHGlobal(inputPtr);
+            Marshal.FreeHGlobal(outputPtr);
+        }
+    }
+}
+'@
+    [Console]::Out.Write([PLib]::Invoke($dllPath, $exportName, 16777216))
+    exit 0
+} catch {
+    [Console]::Error.Write($_.Exception.Message)
+    exit 1
+}
+`)
+	return script.String()
+}

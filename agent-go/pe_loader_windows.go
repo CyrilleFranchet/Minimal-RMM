@@ -64,13 +64,12 @@ var pluginExportPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
 // implementation can never crash the agent or its host. The child executable
 // follows the hosting mode: an on-disk session uses the historical
 // copy-of-self child (streamed or staged through loadPluginPEContext); a
-// memory-hosted session cannot relaunch os.Args[0] (inside a loader host it
-// names powershell.exe) and must write no binary to disk, so the identical
-// stdin-framed contract runs in a bounded Windows PowerShell child that maps
-// the plugin bytes in memory. One-shot plugin commands (__SCREENSHOT__,
-// __PE_LOAD__, __PLUGIN_COMMAND__) use this path. Long-lived channel
-// plugins use loadPluginPEContext directly and keep the copy-of-self child
-// and its in-memory guard.
+// memory-hosted session uses a bounded Windows PowerShell child that either
+// maps the plugin bytes in memory (C# manual mapper) or stages the DLL to
+// a temporary file for Windows-loader plugins. One-shot plugin commands
+// (__SCREENSHOT__, __PE_LOAD__, __PLUGIN_COMMAND__) use this path.
+// Long-lived channel plugins use loadPluginPEContext, which delegates to
+// the matching PowerShell host path in memory-hosted sessions.
 func loadPluginPE(client *http.Client, cfg *config, url, exportName, input string) (string, error) {
 	if memoryHosted() {
 		return loadPluginPEPowershellHost(client, cfg, url, exportName, input)
@@ -82,10 +81,13 @@ func loadPluginPE(client *http.Client, cfg *config, url, exportName, input strin
 
 // loadPluginPEContext is the persistent form used by channel plugins. The
 // caller owns cancellation so a long-lived pivot child cannot outlive the
-// beacon process during shutdown.
+// beacon process during shutdown. In-memory sessions delegate to
+// loadPluginPEPowershellHostContext so that channel plugins (socks, tun)
+// run through a PowerShell child instead of the copy-of-self child that
+// requires an on-disk agent binary.
 func loadPluginPEContext(ctx context.Context, client *http.Client, cfg *config, url, exportName, input string) (result string, resultErr error) {
 	if memoryHosted() {
-		return "", errMemoryHosted
+		return loadPluginPEPowershellHostContext(ctx, client, cfg, url, exportName, input)
 	}
 	if runtime.GOARCH != "amd64" {
 		return "", errors.New("PE plugins require the windows/amd64 agent build")
