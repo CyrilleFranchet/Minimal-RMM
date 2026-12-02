@@ -150,20 +150,41 @@ type profileInfoW struct {
 
 // wmiEnsureProfileLoaded remounts the user's registry hive to clear COM
 // class-store tombstones (ERROR_KEY_DELETED / 0x800703FA).  Production uses
-// wmiLoadProfileOnce; Windows tests substitute a stub so the profile-reload
-// recovery path can be exercised without depending on the User Profile Service.
-var wmiEnsureProfileLoaded = wmiLoadProfileOnceGuarded
+// wmiLoadProfileCooldown; Windows tests substitute a stub so the
+// profile-reload recovery path can be exercised without depending on the
+// User Profile Service.
+//
+// This must NOT use sync.Once: the profile load happens early in the COM
+// worker's lifetime (before CoInitializeEx), consuming the Once.  When the
+// target lab restarts, new tombstoned keys appear, and both
+// cocreateWbemLocator and ConnectServer need to trigger a fresh reload.
+// A 10-second cooldown prevents hammering LoadUserProfileW while still
+// allowing re-execution when new tombstones surface.
+var wmiEnsureProfileLoaded = wmiLoadProfileCooldown
 
 var wmiProfileState struct {
-	sync.Once
-	err error
+	mu       sync.Mutex
+	lastLoad time.Time
+	lastErr  error
 }
 
-func wmiLoadProfileOnceGuarded() error {
-	wmiProfileState.Once.Do(func() {
-		wmiProfileState.err = wmiLoadProfileOnce()
-	})
-	return wmiProfileState.err
+// wmiProfileCooldown is the minimum interval between consecutive
+// LoadUserProfileW calls.  LoadUserProfileW is idempotent (re-loading an
+// already-mounted hive is a no-op), but we avoid calling it on every retry
+// iteration.  10 seconds is long enough to prevent thundering-herd calls,
+// short enough to let a second wmiexec invocation (after a lab restart
+// reintroduces the tombstone) trigger a fresh reload.
+const wmiProfileCooldown = 10 * time.Second
+
+func wmiLoadProfileCooldown() error {
+	wmiProfileState.mu.Lock()
+	defer wmiProfileState.mu.Unlock()
+	if time.Since(wmiProfileState.lastLoad) < wmiProfileCooldown {
+		return wmiProfileState.lastErr
+	}
+	wmiProfileState.lastErr = wmiLoadProfileOnce()
+	wmiProfileState.lastLoad = time.Now()
+	return wmiProfileState.lastErr
 }
 
 func wmiLoadProfileOnce() error {
@@ -684,30 +705,37 @@ func wmiCreateProcessChain(host, command string, identity *winrmCredentials, amb
 			useExplicitBlanket = true
 		}
 	}
-	// ConnectServer with bounded retry for ERROR_KEY_DELETED: the DCOM proxy
-	// activation inside ConnectServer can hit the same class-store tombstone
-	// that affects CoCreateInstance.  Unlike the locator (which we can bypass
-	// with DllGetClassObject), the proxy infrastructure is internal to COM.
-	// We use the same backoff schedule (250ms / 1s / 3s), and if the schedule
-	// is exhausted we try once more after remounting the user's profile hive.
+	// ConnectServer with profile-reload-first retry for ERROR_KEY_DELETED:
+	// the DCOM proxy activation inside ConnectServer can hit the same
+	// class-store tombstone that affects CoCreateInstance.  Unlike the
+	// locator (which we can bypass with DllGetClassObject), the proxy
+	// infrastructure is internal to COM — there is no equivalent escape
+	// hatch.  The tombstone does NOT clear on its own within a few seconds;
+	// it needs an active profile reload (LoadUserProfileW) to remount the
+	// registry hive.  Strategy: on the first 0x800703FA, reload the profile
+	// immediately, then retry.  If that still fails, back off on the bounded
+	// schedule (250ms / 1s / 3s) to give the hive time to settle.
 	connectHR := comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
 		authority, 0,
 		uintptr(unsafe.Pointer(&services)))
-	for attempt := 0; connectHR == hrErrorKeyDeleted; attempt++ {
-		delay, retry := cocreateRetryDelay(connectHR, attempt)
-		if !retry {
-			// Schedule exhausted — try reloading the user profile once.
-			if profileErr := wmiEnsureProfileLoaded(); profileErr == nil {
-				connectHR = comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
-					authority, 0,
-					uintptr(unsafe.Pointer(&services)))
-			}
-			break
-		}
-		wmiCocreateRetrySleep(delay)
+	if connectHR == hrErrorKeyDeleted {
+		// Immediate profile reload — the tombstone needs active clearing.
+		_ = wmiEnsureProfileLoaded()
 		connectHR = comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
 			authority, 0,
 			uintptr(unsafe.Pointer(&services)))
+		// If the profile reload didn't fix it, back off and retry: the
+		// hive remount may need a moment to propagate through HKCR.
+		for attempt := 0; connectHR == hrErrorKeyDeleted; attempt++ {
+			delay, retry := cocreateRetryDelay(connectHR, attempt)
+			if !retry {
+				break
+			}
+			wmiCocreateRetrySleep(delay)
+			connectHR = comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
+				authority, 0,
+				uintptr(unsafe.Pointer(&services)))
+		}
 	}
 	if connectHR != 0 {
 		return fmt.Errorf("WMI connect to %s: COM method 3 failed: 0x%08x", host, connectHR)
