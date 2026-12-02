@@ -201,7 +201,13 @@ def plugin_request(config, documents, limits=None, continuation_token=None, omit
             raise EmbeddingError(f"provide one to {max_docs} document paths")
     for path in documents:
         text(path, "document path", 1024)
-    payload = {**profile_config(config), "documents": documents, "limits": merged_limits}
+    payload = {**profile_config(config), "documents": documents}
+    # Only include new fields when they carry non-default values.  The
+    # companion plugin's request decoder rejects unknown fields, so sending
+    # ``limits`` unconditionally breaks backward compatibility with plugins
+    # that predate the configurable-limits feature.
+    if limits is not None:
+        payload["limits"] = merged_limits
     if continuation_token is not None:
         payload["continuation_token"] = continuation_token
     if omit_vectors:

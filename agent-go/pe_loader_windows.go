@@ -124,14 +124,13 @@ func loadPluginPEContext(ctx context.Context, client *http.Client, cfg *config, 
 	cmd.Stderr = &stderr
 	if err := runPluginCommand(cmd); err != nil {
 		if errors.Is(err, errPluginNeedsLogon) {
-			// On-disk loader: re-execute the agent binary under the
-			// stored make_token credentials via CreateProcessWithLogonW.
+			// Re-execute the agent binary under the verified make_token
+			// credentials via CreateProcessWithLogonW.  The credentials
+			// were snapshotted atomically with the LUID check.
+			creds, _ := logonCredsFromError(err)
 			var args []string
 			if useWindowsLoader {
 				// Grant the logon identity read access to the staged DLL.
-				tokenMu.Lock()
-				creds := spawnCredentials
-				tokenMu.Unlock()
 				identity := creds.user
 				if creds.domain != "" {
 					identity = creds.domain + `\` + creds.user
@@ -140,10 +139,10 @@ func loadPluginPEContext(ctx context.Context, client *http.Client, cfg *config, 
 					return "", fmt.Errorf("grant plugin read access to %s: %w", identity, icaclsErr)
 				}
 				args = []string{os.Args[0], "--plugin-library-child", exportName, stagedPath}
-				return runPluginWithLogonW(ctx, args, strings.NewReader(input))
+				return runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds)
 			}
 			args = []string{os.Args[0], "--plugin-child", exportName}
-			return runPluginWithLogonW(ctx, args, framePluginForChild(data, input))
+			return runPluginWithLogonW(ctx, args, framePluginForChild(data, input), &creds)
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return "", fmt.Errorf("plugin timed out after %s", pluginRunTimeout)

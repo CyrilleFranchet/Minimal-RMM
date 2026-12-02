@@ -358,7 +358,8 @@ class EmbeddingWorkspaceTests(unittest.TestCase):
                 self.assertEqual(payload["plugin"], "document-embeddings-autonomous.dll")
                 dispatched = json.loads(payload["input"])
                 self.assertEqual(dispatched["documents"], paths)
-                self.assertEqual(dispatched["limits"], DEFAULT_LIMITS)
+                # Default limits are not serialized (backward compat).
+                self.assertNotIn("limits", dispatched)
                 self.assertTrue(dispatched["copy_documents"])
 
             event = output_event(6)
@@ -494,6 +495,14 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
         payload = json.loads(req["input"])
         self.assertEqual(payload["limits"]["max_documents"], 64)
         self.assertEqual(payload["limits"]["max_depth"], DEFAULT_LIMITS["max_depth"])
+        self.assertNotIn("continuation_token", payload)
+        self.assertNotIn("omit_vectors", payload)
+
+    def test_request_default_limits_omitted_from_payload(self):
+        """Default requests must not include new fields — backward compat."""
+        req = plugin_request(CONFIG, ["C:\\a.txt"])
+        payload = json.loads(req["input"])
+        self.assertNotIn("limits", payload)
         self.assertNotIn("continuation_token", payload)
         self.assertNotIn("omit_vectors", payload)
 

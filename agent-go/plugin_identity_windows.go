@@ -22,7 +22,30 @@ var (
 // errPluginNeedsLogon signals that the plugin child cannot be started with
 // CreateProcessAsUser (SeAssignPrimaryTokenPrivilege absent) but stored
 // make_token credentials are available for a CreateProcessWithLogonW fallback.
+// The credentials are captured atomically with the identity check to prevent
+// a TOCTOU race where concurrent credential changes could cause the fallback
+// to launch under a different identity than the one verified.
 var errPluginNeedsLogon = errors.New("plugin child needs CreateProcessWithLogonW fallback")
+
+// pluginNeedsLogonError carries the verified credentials alongside the sentinel
+// so callers can pass them straight to runPluginWithLogonW without re-reading
+// global state.
+type pluginNeedsLogonError struct {
+	creds winrmCredentials
+}
+
+func (e *pluginNeedsLogonError) Error() string { return errPluginNeedsLogon.Error() }
+func (e *pluginNeedsLogonError) Is(target error) bool { return target == errPluginNeedsLogon }
+
+// logonCredsFromError extracts the snapshotted credentials from a
+// pluginNeedsLogonError. Returns zero-value and false for any other error.
+func logonCredsFromError(err error) (winrmCredentials, bool) {
+	var e *pluginNeedsLogonError
+	if errors.As(err, &e) {
+		return e.creds, true
+	}
+	return winrmCredentials{}, false
+}
 
 // tokenAuthLUID returns the authentication LUID from a token's TOKEN_STATISTICS.
 // Two tokens belong to the same logon session when their LUIDs match.
@@ -118,14 +141,14 @@ func startPluginCommand(cmd *exec.Cmd) error {
 		// be silently replaced by the stored credentials.
 		if !commandTokenPrivilegeHeld() {
 			tokenMu.Lock()
-			hasCreds := spawnCredentials.user != ""
+			creds := spawnCredentials
 			storedToken := activeToken
 			tokenMu.Unlock()
-			if hasCreds && storedToken != 0 {
+			if creds.user != "" && storedToken != 0 {
 				threadLUID, tErr := tokenAuthLUID(token)
 				storedLUID, sErr := tokenAuthLUID(storedToken)
 				if tErr == nil && sErr == nil && threadLUID == storedLUID {
-					return errPluginNeedsLogon
+					return &pluginNeedsLogonError{creds: creds}
 				}
 				// LUID mismatch or unreadable: the thread identity does not
 				// correspond to the stored credentials. Fall through to the

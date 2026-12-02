@@ -82,9 +82,10 @@ func loadPluginPEPowershellHostContext(ctx context.Context, client *http.Client,
 	cmd.Stderr = &stderr
 	if err := runPluginCommand(cmd); err != nil {
 		if errors.Is(err, errPluginNeedsLogon) {
+			creds, _ := logonCredsFromError(err)
 			args := []string{executable, "-NoLogo", "-NoProfile", "-NonInteractive",
 				"-EncodedCommand", winrmEncodedCommand(script)}
-			return runPluginWithLogonW(ctx, args, cmd.Stdin)
+			return runPluginWithLogonW(ctx, args, cmd.Stdin, &creds)
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return "", fmt.Errorf("plugin timed out after %s", pluginRunTimeout)
@@ -130,9 +131,7 @@ func loadPluginPEPowershellLibraryHost(ctx context.Context, data []byte, exportN
 		if errors.Is(err, errPluginNeedsLogon) {
 			// The child will run as the make_token identity which may lack
 			// read access to the staged DLL. Grant explicit read permission.
-			tokenMu.Lock()
-			creds := spawnCredentials
-			tokenMu.Unlock()
+			creds, _ := logonCredsFromError(err)
 			identity := creds.user
 			if creds.domain != "" {
 				identity = creds.domain + `\` + creds.user
@@ -142,7 +141,7 @@ func loadPluginPEPowershellLibraryHost(ctx context.Context, data []byte, exportN
 			}
 			args := []string{executable, "-NoLogo", "-NoProfile", "-NonInteractive",
 				"-EncodedCommand", winrmEncodedCommand(script)}
-			return runPluginWithLogonW(ctx, args, strings.NewReader(input))
+			return runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds)
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return "", fmt.Errorf("plugin timed out after %s", pluginRunTimeout)
@@ -193,19 +192,27 @@ func createInheritableReadPipe() (readH, writeH syscall.Handle, err error) {
 	return readH, writeH, nil
 }
 
-// runPluginWithLogonW runs a plugin child under the stored make_token
-// credentials using CreateProcessWithLogonW. This fallback handles the case
-// where make_token is active but SeAssignPrimaryTokenPrivilege is absent
-// (typical for WMI-deployed agents with a network logon session). The child
-// uses LOGON_NETCREDENTIALS_ONLY (type-9 logon) to preserve the original
-// make_token semantics: the local identity is the agent's process account,
-// and the network identity is the alternate credentials. This avoids
-// requiring interactive logon rights on the target and does not deposit
-// full credentials in LSASS.
-func runPluginWithLogonW(ctx context.Context, args []string, stdin io.Reader) (string, error) {
-	tokenMu.Lock()
-	creds := spawnCredentials
-	tokenMu.Unlock()
+// runPluginWithLogonW runs a plugin child under make_token credentials using
+// CreateProcessWithLogonW.  When *captured* carries a non-empty user the
+// credentials are used directly — this is the TOCTOU-safe path where the
+// caller verified the identity and snapshotted the credentials atomically.
+// A nil or zero-value *captured* falls back to reading the global
+// spawnCredentials (acceptable only for call-sites that cannot race, e.g.
+// the PowerShell host's own fallback where the caller already holds the
+// token under the same lock scope).
+//
+// The child uses LOGON_NETCREDENTIALS_ONLY (type-9 logon) to preserve the
+// original make_token semantics: the local identity is the agent's process
+// account, and the network identity is the alternate credentials.
+func runPluginWithLogonW(ctx context.Context, args []string, stdin io.Reader, captured *winrmCredentials) (string, error) {
+	var creds winrmCredentials
+	if captured != nil && captured.user != "" {
+		creds = *captured
+	} else {
+		tokenMu.Lock()
+		creds = spawnCredentials
+		tokenMu.Unlock()
+	}
 	if creds.user == "" {
 		return "", errors.New("no stored credentials for plugin logon fallback")
 	}
