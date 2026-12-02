@@ -104,11 +104,13 @@ func loadPluginPEContext(ctx context.Context, client *http.Client, cfg *config, 
 		return "", err
 	}
 	var cmd *exec.Cmd
+	var stagedPath string
 	if useWindowsLoader {
 		path, cleanup, err := stageWindowsPlugin(data)
 		if err != nil {
 			return "", err
 		}
+		stagedPath = path
 		defer func() { resultErr = errors.Join(resultErr, cleanup()) }()
 		cmd = exec.CommandContext(ctx, os.Args[0], "--plugin-library-child", exportName, path)
 		cmd.Stdin = strings.NewReader(input)
@@ -121,6 +123,28 @@ func loadPluginPEContext(ctx context.Context, client *http.Client, cfg *config, 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := runPluginCommand(cmd); err != nil {
+		if errors.Is(err, errPluginNeedsLogon) {
+			// On-disk loader: re-execute the agent binary under the
+			// stored make_token credentials via CreateProcessWithLogonW.
+			var args []string
+			if useWindowsLoader {
+				// Grant the logon identity read access to the staged DLL.
+				tokenMu.Lock()
+				creds := spawnCredentials
+				tokenMu.Unlock()
+				identity := creds.user
+				if creds.domain != "" {
+					identity = creds.domain + `\` + creds.user
+				}
+				if icaclsErr := exec.Command("icacls", stagedPath, "/grant", identity+":R").Run(); icaclsErr != nil {
+					return "", fmt.Errorf("grant plugin read access to %s: %w", identity, icaclsErr)
+				}
+				args = []string{os.Args[0], "--plugin-library-child", exportName, stagedPath}
+				return runPluginWithLogonW(ctx, args, strings.NewReader(input))
+			}
+			args = []string{os.Args[0], "--plugin-child", exportName}
+			return runPluginWithLogonW(ctx, args, framePluginForChild(data, input))
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return "", fmt.Errorf("plugin timed out after %s", pluginRunTimeout)
 		}
