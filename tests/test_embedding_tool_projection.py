@@ -112,3 +112,24 @@ class EmbeddingToolProjectionTests(unittest.TestCase):
         summary = compact_embedding_payload(original)
         self.assertEqual(len(summary['results']), 32)
         self.assertLess(len(json.dumps(summary)), len(json.dumps(original)) // 20)
+
+    def test_continuation_fields_preserved_in_summary(self):
+        original = output(False)
+        original['has_more'] = True
+        original['continuation_token'] = 'djEAQzpcTGFiADMy'
+        summary = compact_embedding_payload(original)
+        self.assertTrue(summary['has_more'])
+        self.assertEqual(summary['continuation_token'], 'djEAQzpcTGFiADMy')
+
+    def test_no_continuation_fields_when_absent(self):
+        original = output(False)
+        summary = compact_embedding_payload(original)
+        self.assertNotIn('has_more', summary)
+        self.assertNotIn('continuation_token', summary)
+
+    def test_has_more_false_still_preserved(self):
+        original = output(False)
+        original['has_more'] = False
+        summary = compact_embedding_payload(original)
+        # has_more=False is not None, so it gets preserved
+        self.assertIs(summary['has_more'], False)

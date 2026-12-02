@@ -7,7 +7,9 @@
   let labelRows = [];
   let labelSerial = 0;
   const modelFields = ["repo", "revision", "onnx_file", "tokenizer_file", "sha256", "input_names", "output_name", "pooling"];
+  const limitFields = ["max_file_bytes", "max_docx_xml_bytes", "max_tokens_per_document", "max_documents", "max_depth"];
   let defaultProfile = null;
+  let lastContinuationToken = null;
 
   function message(value, error = false) {
     $("status").textContent = value;
@@ -107,6 +109,18 @@
     return $("documents").value.split(/\r?\n/).map((path) => path.trim()).filter(Boolean);
   }
 
+  function readLimits() {
+    const limits = {};
+    for (const key of limitFields) {
+      const el = $(`limit-${key}`);
+      if (el && el.value.trim()) {
+        const v = Number(el.value);
+        if (Number.isInteger(v) && v > 0) limits[key] = v;
+      }
+    }
+    return limits;
+  }
+
   function updateSummary() {
     try {
       const config = readForm();
@@ -115,7 +129,9 @@
       const copies = config.copy_documents
         ? `Local copies: ${config.copy_labels.length ? config.copy_labels.join(", ") : "all successfully embedded documents"}${config.copy_threshold ? `; score ≥ ${config.copy_threshold}` : ""}.`
         : "Local copies: off.";
-      $("run-summary").textContent = `Session: ${$("session").value.trim() || "not selected"}. ${documentPaths().length} input paths (up to 32 expanded documents). Model: ${config.model.repo}. Labels: ${config.labels.map((label) => label.name).join(", ") || "none"}. ${copies} ${dirty ? "Save profile changes before running." : `Saved profile: ${saved.name}.`}`;
+      const maxDocs = readLimits().max_documents || 32;
+      const contLabel = lastContinuationToken ? " Continuation token available from last run." : "";
+      $("run-summary").textContent = `Session: ${$("session").value.trim() || "not selected"}. ${documentPaths().length} input paths (up to ${maxDocs} expanded documents). Model: ${config.model.repo}. Labels: ${config.labels.map((label) => label.name).join(", ") || "none"}. ${copies} ${dirty ? "Save profile changes before running." : `Saved profile: ${saved.name}.`}${contLabel}`;
     } catch (error) {
       $("run-summary").textContent = `Finish the profile: ${error.message}`;
     }
@@ -237,8 +253,9 @@
     });
     for (const key of modelFields) $(key).addEventListener("input", () => { syncPreset(); updateSummary(); });
     for (const id of ["copy_documents", "copy-mode", "threshold-enabled"]) $(id).addEventListener("change", updateEditor);
-    for (const id of ["name", "auth", "prompt", "label_prompt", "max_tokens", "copy_threshold", "session", "documents"]) {
-      $(id).addEventListener("input", updateSummary);
+    for (const id of ["name", "auth", "prompt", "label_prompt", "max_tokens", "copy_threshold", "session", "documents",
+                       ...limitFields.map((k) => `limit-${k}`)]) {
+      const el = $(id); if (el) el.addEventListener("input", updateSummary);
     }
     bind("open", async () => {
       $("dialog").showModal(); message("Loading saved workspace configuration…");
@@ -297,14 +314,30 @@
         throw new Error("Save your configuration changes before running.");
       }
       const documents = documentPaths();
+      const limits = readLimits();
+      const maxDocs = limits.max_documents || 32;
       if (!$("session").value.trim()) throw new Error("Enter a session ID before running.");
-      if (!documents.length || documents.length > 32) throw new Error("Enter 1 to 32 file or directory paths, one per line.");
+      const useContinuation = $("use-continuation")?.checked && lastContinuationToken;
+      if (!useContinuation && (!documents.length || documents.length > maxDocs)) {
+        throw new Error(`Enter 1 to ${maxDocs} file or directory paths, one per line.`);
+      }
       $("run-status").textContent = "Submitting embedding run…";
-      const data = await request("run", "POST", { session_ref: $("session").value.trim(), profile,
-        documents });
-      const status = `Queued for ${data.session_id}. Inspect the session output, then save its exact event ID below.`;
+      const body = { session_ref: $("session").value.trim(), profile, documents };
+      if (Object.keys(limits).length) body.limits = limits;
+      if (useContinuation) body.continuation_token = lastContinuationToken;
+      if ($("omit-vectors")?.checked) body.omit_vectors = true;
+      const data = await request("run", "POST", body);
+      lastContinuationToken = null;
+      let status = `Queued for ${data.session_id}. Inspect the session output, then save its exact event ID below.`;
+      if ($("use-continuation")) $("use-continuation").checked = false;
       $("run-status").textContent = status;
+      $("continuation-info").textContent = "";
       message(status);
+    });
+    bind("continue-batch", async () => {
+      if (!lastContinuationToken) throw new Error("No continuation token from a previous run. Run a batch first.");
+      $("use-continuation").checked = true;
+      $("run").click();
     });
     bind("save-result", async () => {
       await request("results", "POST", { session_ref: $("session").value.trim(), event_id: Number($("event").value) });
@@ -328,7 +361,12 @@
           try {
             const result = JSON.parse(event.body);
             if (result.model && Array.isArray(result.results)) {
-              $("events").append(new Option(`${result.model} · ${result.results.length} result rows · ${event.timestamp}`, String(event.id)));
+              const more = result.has_more ? " [MORE]" : "";
+              $("events").append(new Option(`${result.model} · ${result.results.length} result rows${more} · ${event.timestamp}`, String(event.id)));
+              if (result.continuation_token) {
+                lastContinuationToken = result.continuation_token;
+                $("continuation-info").textContent = `Continuation token available from event ${event.id}. Click Continue batch to resume.`;
+              }
             }
           } catch { /* Other command output is not an embedding collection. */ }
         }

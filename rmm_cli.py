@@ -521,11 +521,17 @@ class RmmApiClient:
         method = {"save": "POST", "delete": "DELETE"}.get(action, "GET")
         return self.request(method, path, {"config": config} if action == "save" else None)
 
-    def run_embeddings(self, session_ref, profile, documents):
+    def run_embeddings(self, session_ref, profile, documents, limits=None,
+                        continuation_token=None, omit_vectors=False):
         """Queue explicit file or directory paths using a saved profile."""
-        return self.request("POST", "/api/v1/embeddings/run", {
-            "session_ref": session_ref, "profile": profile, "documents": documents,
-        })
+        body = {"session_ref": session_ref, "profile": profile, "documents": documents}
+        if limits:
+            body["limits"] = limits
+        if continuation_token:
+            body["continuation_token"] = continuation_token
+        if omit_vectors:
+            body["omit_vectors"] = True
+        return self.request("POST", "/api/v1/embeddings/run", body)
 
     def embedding_results(self, action="list", name="", session_ref="", event_id=0):
         """List, read, save, or delete a selected embedding result collection."""
@@ -3141,7 +3147,17 @@ def cmd_embeddings(client, state, args):
     """Dispatch profile management, execution, and result export for the CLI."""
     action = args.embedding_action
     if args.embedding_group == "run":
-        code, data = client.run_embeddings(require_session(state, args.session), args.profile, args.document)
+        limits = {}
+        for key in ("max_file_bytes", "max_docx_xml_bytes", "max_tokens_per_document", "max_documents", "max_depth"):
+            value = getattr(args, key, None)
+            if value is not None:
+                limits[key] = value
+        code, data = client.run_embeddings(
+            require_session(state, args.session), args.profile, args.document,
+            limits=limits or None,
+            continuation_token=getattr(args, "continuation_token", None),
+            omit_vectors=getattr(args, "omit_vectors", False),
+        )
     elif args.embedding_group == "profiles":
         config = None
         if action == "save":
@@ -3583,7 +3599,14 @@ def build_parser() -> argparse.ArgumentParser:
     run = groups.add_parser("run", parents=[shared], help="Queue a document batch with a saved profile")
     run.add_argument("profile")
     run.add_argument("--session", "-s")
-    run.add_argument("--document", action="append", required=True, help="Windows file or directory path, including UNC; repeat up to 32 paths (32 expanded documents maximum)")
+    run.add_argument("--document", action="append", required=True, help="Windows file or directory path, including UNC; repeat for each path")
+    run.add_argument("--max-file-bytes", type=int, dest="max_file_bytes", help="Maximum source-file size in bytes (default 20 MiB, ceiling 64 MiB)")
+    run.add_argument("--max-docx-xml-bytes", type=int, dest="max_docx_xml_bytes", help="Maximum uncompressed DOCX XML in bytes (default 8 MiB, ceiling 32 MiB)")
+    run.add_argument("--max-tokens-per-document", type=int, dest="max_tokens_per_document", help="Maximum tokens per document (default 65536, ceiling 262144)")
+    run.add_argument("--max-documents", type=int, dest="max_documents", help="Maximum documents per batch (default 32, ceiling 256)")
+    run.add_argument("--max-depth", type=int, dest="max_depth", help="Maximum directory recursion depth (default 8, ceiling 16)")
+    run.add_argument("--continuation-token", dest="continuation_token", help="Resume from a previous incomplete batch")
+    run.add_argument("--omit-vectors", action="store_true", dest="omit_vectors", help="Return classifications without embedding vectors")
     run.set_defaults(func=cmd_embeddings, embedding_action="run")
     for group in ("profiles", "results"):
         commands = groups.add_parser(group).add_subparsers(dest="embedding_action", required=True)

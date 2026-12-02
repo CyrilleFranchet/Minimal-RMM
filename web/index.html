@@ -743,11 +743,26 @@
     <label for="embedding-import">Import profile JSON, then save</label><input id="embedding-import" type="file" accept=".json,application/json">
     <fieldset><legend>4. Run on authorized documents</legend>
       <label for="embedding-session">Session ID or unique prefix</label><input id="embedding-session" list="embedding-sessions"><datalist id="embedding-sessions"></datalist>
-      <label for="embedding-documents">Windows file or directory paths, one per line (maximum 32)</label>
+      <label for="embedding-documents">Windows file or directory paths, one per line</label>
       <textarea id="embedding-documents" rows="4" placeholder="C:\Lab\strategy.docx" spellcheck="false" aria-describedby="embedding-path-help"></textarea>
-      <p id="embedding-path-help" class="ai-hint">Examples: <code>C:\Lab\notes.txt</code>, <code>C:\Lab Docs</code>, or <code>\\fileserver\share\Docs</code>. Enter paths without surrounding quotes. Directories expand recursively up to eight levels without following links. Expansion beyond 32 documents fails the run; unusable paths produce error rows.</p>
+      <p id="embedding-path-help" class="ai-hint">Examples: <code>C:\Lab\notes.txt</code>, <code>C:\Lab Docs</code>, or <code>\\fileserver\share\Docs</code>. Enter paths without surrounding quotes. Directories expand recursively. When a directory contains more files than one batch permits, the response includes a continuation token; click <strong>Continue batch</strong> to resume.</p>
+      <details id="embedding-limits"><summary>Optional limits (defaults apply when empty)</summary>
+        <div class="embedding-grid">
+          <div><label for="embedding-limit-max_file_bytes">Max file size (bytes)</label><input id="embedding-limit-max_file_bytes" type="number" min="1" placeholder="20971520" title="Maximum source-file size in bytes. Default 20 MiB, ceiling 64 MiB."></div>
+          <div><label for="embedding-limit-max_docx_xml_bytes">Max DOCX XML (bytes)</label><input id="embedding-limit-max_docx_xml_bytes" type="number" min="1" placeholder="8388608" title="Maximum uncompressed DOCX XML in bytes. Default 8 MiB, ceiling 32 MiB."></div>
+          <div><label for="embedding-limit-max_tokens_per_document">Max tokens/document</label><input id="embedding-limit-max_tokens_per_document" type="number" min="1" placeholder="65536" title="Maximum tokens per document. Default 65536, ceiling 262144."></div>
+          <div><label for="embedding-limit-max_documents">Max documents/batch</label><input id="embedding-limit-max_documents" type="number" min="1" placeholder="32" title="Maximum documents per batch. Default 32, ceiling 256."></div>
+          <div><label for="embedding-limit-max_depth">Max directory depth</label><input id="embedding-limit-max_depth" type="number" min="1" placeholder="8" title="Maximum directory recursion depth. Default 8, ceiling 16."></div>
+        </div>
+      </details>
+      <label for="embedding-omit-vectors"><input id="embedding-omit-vectors" type="checkbox"> Omit embedding vectors (classifications only, smaller response)</label>
       <p id="embedding-run-summary" class="embedding-summary" role="status" aria-live="polite"></p>
-      <button id="embedding-run" type="button">Run saved profile</button>
+      <div class="embedding-actions">
+        <button id="embedding-run" type="button">Run saved profile</button>
+        <button id="embedding-continue-batch" type="button" class="secondary" title="Resume processing from the last continuation token">Continue batch</button>
+        <label for="embedding-use-continuation" class="embedding-continuation-label"><input id="embedding-use-continuation" type="checkbox" hidden> </label>
+      </div>
+      <p id="embedding-continuation-info" class="ai-hint" role="status" aria-live="polite"></p>
       <p id="embedding-run-status" role="status" aria-live="polite"></p>
     </fieldset>
     <fieldset><legend>5. Save and export results</legend>

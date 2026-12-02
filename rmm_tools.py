@@ -93,9 +93,13 @@ def tool_embedding_profiles(client, action="list", name="", config=None):
     return _json_result({"ok": code == 200, "status": code, "data": data})
 
 
-def tool_run_embeddings(client, session_ref, profile, documents):
+def tool_run_embeddings(client, session_ref, profile, documents, limits=None,
+                         continuation_token=None, omit_vectors=False):
     """Queue explicit file or directory paths using a previously saved profile."""
-    code, data = client.run_embeddings(session_ref, profile, documents)
+    code, data = client.run_embeddings(session_ref, profile, documents,
+                                        limits=limits,
+                                        continuation_token=continuation_token,
+                                        omit_vectors=bool(omit_vectors))
     return _json_result({"ok": code == 200, "status": code, "data": data})
 
 
@@ -1135,7 +1139,7 @@ TOOL_HANDLERS = {
     "get_ai_job": lambda c, a: tool_get_ai_job(c, a["job_id"]),
     "settings": lambda c, a: tool_settings(c, a.get("action", "show"), a.get("settings")),
     "embedding_profiles": lambda c, a: tool_embedding_profiles(c, a.get("action", "list"), a.get("name", ""), a.get("config")),
-    "run_embeddings": lambda c, a: tool_run_embeddings(c, a["session_ref"], a["profile"], a["documents"]),
+    "run_embeddings": lambda c, a: tool_run_embeddings(c, a["session_ref"], a["profile"], a["documents"], a.get("limits"), a.get("continuation_token"), a.get("omit_vectors", False)),
     "embedding_results": lambda c, a: tool_embedding_results(c, a.get("action", "list"), a.get("name", ""), a.get("session_ref", ""), a.get("event_id", 0)),
     "health": lambda c, a: tool_health(c),
     "list_sessions": lambda c, a: tool_list_sessions(c),
@@ -2350,12 +2354,26 @@ OPENAI_TOOLS.extend(
                'description': 'Classify explicit authorized files or directories (including UNC) using a saved profile. '
                               'Requires document-embeddings-autonomous.dll and a Go PE agent. Missing DLL is a deployment blocker: '
                               'do not substitute document-embeddings.dll or retry via queue_pe_load command=Run. '
-                              'Inspect the profile first: copy_documents may copy matching files. Queued is not completed; inspect matching session events.',
+                              'Inspect the profile first: copy_documents may copy matching files. Queued is not completed; inspect matching session events. '
+                              'Optional limits override defaults within hard ceilings; continuation_token resumes a previous incomplete batch; '
+                              'omit_vectors returns classifications without vectors to reduce response size.',
                'parameters': {'type': 'object',
                               'properties': {'session_ref': {'type': 'string'},
                                              'profile': {'type': 'string'},
                                              'documents': {'type': 'array',
-                                                           'items': {'type': 'string'}}},
+                                                           'items': {'type': 'string'}},
+                                             'limits': {'type': 'object',
+                                                        'description': 'Optional per-request overrides: max_file_bytes, max_docx_xml_bytes, max_tokens_per_document, max_documents, max_depth.',
+                                                        'properties': {
+                                                            'max_file_bytes': {'type': 'integer'},
+                                                            'max_docx_xml_bytes': {'type': 'integer'},
+                                                            'max_tokens_per_document': {'type': 'integer'},
+                                                            'max_documents': {'type': 'integer'},
+                                                            'max_depth': {'type': 'integer'}}},
+                                             'continuation_token': {'type': 'string',
+                                                                    'description': 'Resume from a previous incomplete batch.'},
+                                             'omit_vectors': {'type': 'boolean',
+                                                              'description': 'Return classifications without embedding vectors.'}},
                               'required': ['session_ref', 'profile', 'documents']}}},
  {'type': 'function',
   'function': {'name': 'embedding_results',

@@ -1,6 +1,7 @@
 """Saved embedding profiles and explicitly selected results for one storage owner."""
 from __future__ import annotations
 
+import base64
 from datetime import datetime, timezone
 import json
 import math
@@ -16,9 +17,79 @@ DEFAULT_PROFILE_PATH = Path(__file__).resolve().parent / "examples" / "embedding
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
+# Default and hard-ceiling limits.  Requests may lower a default but never
+# exceed the ceiling.  Keeping the ceilings here avoids an accidental request
+# exhausting the agent.
+DEFAULT_LIMITS = {
+    "max_file_bytes": 20 * 1024 * 1024,       # 20 MiB source file
+    "max_docx_xml_bytes": 8 * 1024 * 1024,     # 8 MiB uncompressed DOCX XML
+    "max_tokens_per_document": 65_536,
+    "max_documents": 32,
+    "max_depth": 8,
+}
+HARD_CEILINGS = {
+    "max_file_bytes": 64 * 1024 * 1024,        # 64 MiB absolute ceiling
+    "max_docx_xml_bytes": 32 * 1024 * 1024,    # 32 MiB absolute ceiling
+    "max_tokens_per_document": 262_144,
+    "max_documents": 256,
+    "max_depth": 16,
+}
+LIMIT_KEYS = tuple(DEFAULT_LIMITS)
+
+# Continuation token encoding: base64url of ``path\0cursor``
+CONTINUATION_VERSION = "v1"
+
 
 class EmbeddingError(ValueError):
     """Invalid embedding configuration, request, or result."""
+
+
+def validate_limits(limits):
+    """Validate optional per-request limits and merge with defaults.
+
+    Returns a dict with every limit key, using the caller's value when
+    provided and the default otherwise.  Values above the hard ceiling or
+    below 1 are rejected.
+    """
+    if limits is None:
+        return dict(DEFAULT_LIMITS)
+    if not isinstance(limits, dict):
+        raise EmbeddingError("limits must be an object")
+    unknown = set(limits) - set(LIMIT_KEYS)
+    if unknown:
+        raise EmbeddingError(f"unknown limit keys: {', '.join(sorted(unknown))}")
+    merged = dict(DEFAULT_LIMITS)
+    for key in LIMIT_KEYS:
+        if key not in limits:
+            continue
+        value = limits[key]
+        if type(value) is not int or value < 1:
+            raise EmbeddingError(f"limits.{key} must be a positive integer")
+        if value > HARD_CEILINGS[key]:
+            raise EmbeddingError(f"limits.{key} exceeds the hard ceiling of {HARD_CEILINGS[key]}")
+        merged[key] = value
+    return merged
+
+
+def encode_continuation_token(path, cursor):
+    """Encode a continuation token for resuming directory enumeration."""
+    payload = f"{CONTINUATION_VERSION}\0{path}\0{cursor}"
+    return base64.urlsafe_b64encode(payload.encode("utf-8")).rstrip(b"=").decode("ascii")
+
+
+def decode_continuation_token(token):
+    """Decode and validate a continuation token.  Returns ``(path, cursor)``."""
+    if not isinstance(token, str) or len(token) > 2048:
+        raise EmbeddingError("invalid continuation_token")
+    try:
+        padded = token + "=" * (-len(token) % 4)
+        raw = base64.urlsafe_b64decode(padded).decode("utf-8")
+    except Exception:
+        raise EmbeddingError("invalid continuation_token encoding")
+    parts = raw.split("\0", 2)
+    if len(parts) != 3 or parts[0] != CONTINUATION_VERSION:
+        raise EmbeddingError("invalid continuation_token version")
+    return parts[1], int(parts[2])
 
 
 def encode(value):
@@ -111,20 +182,43 @@ def default_profile():
     return profile_config(json.loads(DEFAULT_PROFILE_PATH.read_text(encoding="utf-8")))
 
 
-def plugin_request(config, documents):
-    """Build a bounded request for explicit documents without silent truncation."""
-    if not isinstance(documents, list) or not 1 <= len(documents) <= 32:
-        raise EmbeddingError("provide one to 32 document paths")
+def plugin_request(config, documents, limits=None, continuation_token=None, omit_vectors=False):
+    """Build a bounded request for explicit documents without silent truncation.
+
+    *limits* overrides per-request defaults within hard ceilings.
+    *continuation_token* resumes a previous incomplete batch.
+    *omit_vectors* asks the plugin to return classifications without vectors.
+    """
+    merged_limits = validate_limits(limits)
+    max_docs = merged_limits["max_documents"]
+    if continuation_token is not None:
+        text(continuation_token, "continuation_token", 2048)
+        # When continuing, documents list may be empty (the token carries the path).
+        if not isinstance(documents, list) or len(documents) > max_docs:
+            raise EmbeddingError(f"provide zero to {max_docs} document paths with a continuation token")
+    else:
+        if not isinstance(documents, list) or not 1 <= len(documents) <= max_docs:
+            raise EmbeddingError(f"provide one to {max_docs} document paths")
     for path in documents:
         text(path, "document path", 1024)
-    value = encode({**profile_config(config), "documents": documents})
+    payload = {**profile_config(config), "documents": documents, "limits": merged_limits}
+    if continuation_token is not None:
+        payload["continuation_token"] = continuation_token
+    if omit_vectors:
+        payload["omit_vectors"] = True
+    value = encode(payload)
     if len(value.encode("utf-8")) > 4096:
         raise EmbeddingError("plugin input exceeds 4096 bytes; reduce the document batch or profile")
     return {"plugin": PLUGIN, "export": "Run", "input": value}
 
 
 def result_payload(event):
-    """Validate explicitly selected output before saving an embedding collection."""
+    """Validate explicitly selected output before saving an embedding collection.
+
+    The plugin may include ``continuation_token`` and ``has_more`` when a
+    directory contains more files than one batch permits.  These fields are
+    preserved in the validated output so callers can decide to continue.
+    """
     if not isinstance(event, dict) or event.get("type") != "output":
         raise EmbeddingError("select an output event containing embedding JSON")
     raw = event.get("body")
@@ -134,15 +228,23 @@ def result_payload(event):
         value = json.loads(raw)
     except ValueError as exc:
         raise EmbeddingError("event does not contain embedding JSON") from exc
-    fields(value, ("model", "revision", "copy_directory", "results"), "result")
+    allowed_top = ("model", "revision", "copy_directory", "results",
+                   "continuation_token", "has_more")
+    fields(value, allowed_top, "result")
     if not isinstance(value.get("model"), str) or not REPO.fullmatch(value["model"]):
         raise EmbeddingError("invalid result model")
     if not isinstance(value.get("revision"), str) or not re.fullmatch(r"[a-fA-F0-9]{40}", value["revision"]):
         raise EmbeddingError("invalid result revision")
     if value.get("copy_directory") is not None:
         text(value["copy_directory"], "copy directory", 1024)
+    # Continuation fields: validate when present but do not require them.
+    if "has_more" in value and type(value["has_more"]) is not bool:
+        raise EmbeddingError("has_more must be a boolean")
+    if "continuation_token" in value:
+        text(value["continuation_token"], "continuation_token", 2048)
     rows = value.get("results")
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 64:
+    max_result_rows = HARD_CEILINGS["max_documents"] + 64  # embedded + error rows
+    if not isinstance(rows, list) or not 1 <= len(rows) <= max_result_rows:
         raise EmbeddingError("invalid document results")
     dimension = None
     embedded = 0
@@ -156,7 +258,7 @@ def result_payload(event):
                 raise EmbeddingError("failed document has an embedding, classification, or copy destination")
             continue
         embedded += 1
-        if embedded > 32:
+        if embedded > HARD_CEILINGS["max_documents"]:
             raise EmbeddingError("too many embedded documents")
         if not isinstance(vector, list) or not 1 <= len(vector) <= 4096 or any(type(v) not in (int, float) or abs(v) > 3.4028235e38 or not math.isfinite(v) for v in vector):
             raise EmbeddingError("invalid embedding vector")
@@ -199,10 +301,17 @@ def compact_embedding_payload(value):
                     if isinstance(vector, list):
                         projected["embedding_dimensions"] = len(vector)
                     rows.append(projected)
-                return {**result, "results": rows, "vectors_omitted": True,
-                        "document_count": len(rows),
-                        "error_count": sum(bool(row.get("error")) for row in rows),
-                        "copied_count": sum(bool(row.get("copied_to")) for row in rows)}
+                summary = {**result, "results": rows, "vectors_omitted": True,
+                           "document_count": len(rows),
+                           "error_count": sum(bool(row.get("error")) for row in rows),
+                           "copied_count": sum(bool(row.get("copied_to")) for row in rows)}
+                # Preserve continuation fields so AI tools see whether more
+                # batches remain.
+                if result.get("has_more") is not None:
+                    summary["has_more"] = result["has_more"]
+                if result.get("continuation_token"):
+                    summary["continuation_token"] = result["continuation_token"]
+                return summary
         return {key: compact_embedding_payload(item) for key, item in value.items()}
     if isinstance(value, list):
         return [compact_embedding_payload(item) for item in value]
@@ -268,11 +377,25 @@ def embedding_api(store, method, parts, body=None, queue=None, event=None):
             except (OSError, ValueError, TypeError):
                 return 500, {"error": "default_embedding_profile_unavailable"}
         if method == "POST" and parts == ["embeddings", "run"]:
-            fields(body, ("profile", "session_ref", "documents"), "run")
+            allowed_run = ("profile", "session_ref", "documents",
+                           "limits", "continuation_token", "omit_vectors")
+            fields(body, allowed_run, "run")
             profile = store.get("profiles", text(body.get("profile"), "profile", 64))
             if profile is None:
                 return 404, {"error": "profile_not_found"}
-            return queue(text(body.get("session_ref"), "session reference", 128), plugin_request(profile["config"], body.get("documents")))
+            omit = body.get("omit_vectors")
+            if omit is not None and type(omit) is not bool:
+                raise EmbeddingError("omit_vectors must be a boolean")
+            return queue(
+                text(body.get("session_ref"), "session reference", 128),
+                plugin_request(
+                    profile["config"],
+                    body.get("documents", []),
+                    limits=body.get("limits"),
+                    continuation_token=body.get("continuation_token"),
+                    omit_vectors=bool(omit),
+                ),
+            )
         if len(parts) not in (2, 3) or parts[0] != "embeddings" or parts[1] not in ("profiles", "results"):
             return 404, {"error": "not_found"}
         kind = parts[1]

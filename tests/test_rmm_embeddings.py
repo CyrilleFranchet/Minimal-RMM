@@ -9,7 +9,9 @@ import unittest
 from unittest.mock import Mock, patch
 from http.server import ThreadingHTTPServer
 
-from rmm_embeddings import EmbeddingError, EmbeddingStore, default_profile, embedding_api, profile_config, plugin_request, result_payload
+from rmm_embeddings import (EmbeddingError, EmbeddingStore, default_profile, embedding_api, profile_config,
+                             plugin_request, result_payload, validate_limits, encode_continuation_token,
+                             decode_continuation_token, DEFAULT_LIMITS, HARD_CEILINGS)
 from rmm_tools import tool_embedding_profiles, tool_run_embeddings, tool_embedding_results, OPENAI_TOOLS
 from rmm_cli import RmmApiClient, build_parser
 from server_rmm import RMMHandler
@@ -18,13 +20,18 @@ from workspace_service import WorkspaceService, WorkspaceRequestHandler
 CONFIG = json.loads((Path(__file__).resolve().parents[1] / "examples/embedding-profile.json").read_text())
 
 
-def output_event(event_id=4):
+def output_event(event_id=4, has_more=False, continuation_token=None):
     """Return one embedding output fixture, independent of unrelated events."""
-    return {"id": event_id, "type": "output", "body": json.dumps({
+    body = {
         "model": CONFIG["model"]["repo"], "revision": CONFIG["model"]["revision"],
         "results": [{"path": "C:\\Lab\\a.txt", "embedding": [0.6, 0.8]},
                     {"path": "C:\\Lab\\missing.txt", "error": "not found", "embedding": None}],
-    })}
+    }
+    if has_more:
+        body["has_more"] = True
+    if continuation_token is not None:
+        body["continuation_token"] = continuation_token
+    return {"id": event_id, "type": "output", "body": json.dumps(body)}
 
 
 class EmbeddingValidationTests(unittest.TestCase):
@@ -83,11 +90,12 @@ class EmbeddingValidationTests(unittest.TestCase):
         """Directory enumeration may add per-path error rows to embedded files."""
         event = output_event()
         data = json.loads(event["body"])
-        data["results"] = [{"path": f"C:\\Lab\\f{i}.txt", "embedding": [0.6, 0.8]} for i in range(32)]
+        max_docs = HARD_CEILINGS["max_documents"]
+        data["results"] = [{"path": f"C:\\Lab\\f{i}.txt", "embedding": [0.6, 0.8]} for i in range(max_docs)]
         data["results"] += [{"path": f"C:\\Lab\\d{i}", "error": "directory contains no supported documents"}
                             for i in range(4)]
         event["body"] = json.dumps(data)
-        self.assertEqual(len(result_payload(event)["results"]), 36)
+        self.assertEqual(len(result_payload(event)["results"]), max_docs + 4)
         data["results"].append({"path": "C:\\Lab\\extra.txt", "embedding": [0.6, 0.8]})
         event["body"] = json.dumps(data)
         with self.assertRaisesRegex(EmbeddingError, "too many embedded"):
@@ -147,7 +155,7 @@ class EmbeddingValidationTests(unittest.TestCase):
     def test_utf8_byte_limit_and_empty_batches(self):
         with self.assertRaisesRegex(EmbeddingError, "4096 bytes"):
             plugin_request(CONFIG, ["C:\\" + "é" * 400 + str(i) for i in range(5)])
-        for docs in ([], ["a"] * 33, "a"):
+        for docs in ([], ["a"] * (DEFAULT_LIMITS["max_documents"] + 1), "a"):
             with self.assertRaises(EmbeddingError):
                 plugin_request(CONFIG, docs)
 
@@ -348,7 +356,10 @@ class EmbeddingWorkspaceTests(unittest.TestCase):
                 args.func(self.client, {}, args)
                 payload = proxy.call_args.args[2]
                 self.assertEqual(payload["plugin"], "document-embeddings-autonomous.dll")
-                self.assertEqual(json.loads(payload["input"]), {**profile_config(config), "documents": paths})
+                dispatched = json.loads(payload["input"])
+                self.assertEqual(dispatched["documents"], paths)
+                self.assertEqual(dispatched["limits"], DEFAULT_LIMITS)
+                self.assertTrue(dispatched["copy_documents"])
 
             event = output_event(6)
             result = json.loads(event["body"])
@@ -403,3 +414,213 @@ class EmbeddingServerTests(unittest.TestCase):
             self.assertEqual(len(handler._json.call_args.args[1]["results"]), 1)
             RMMHandler._handle_api_delete(handler, "/api/v1/embeddings/profiles/test")
             self.assertEqual(handler._json.call_args.args[0], 200)
+
+
+class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
+    """Validate configurable limits, continuation tokens, and omit_vectors."""
+
+    # -- validate_limits -------------------------------------------------
+
+    def test_none_returns_defaults(self):
+        self.assertEqual(validate_limits(None), DEFAULT_LIMITS)
+
+    def test_partial_override_merges_with_defaults(self):
+        merged = validate_limits({"max_documents": 64})
+        self.assertEqual(merged["max_documents"], 64)
+        self.assertEqual(merged["max_file_bytes"], DEFAULT_LIMITS["max_file_bytes"])
+
+    def test_all_keys_accepted_at_ceiling(self):
+        merged = validate_limits(dict(HARD_CEILINGS))
+        self.assertEqual(merged, HARD_CEILINGS)
+
+    def test_rejects_above_ceiling(self):
+        for key, ceiling in HARD_CEILINGS.items():
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(EmbeddingError, "hard ceiling"):
+                    validate_limits({key: ceiling + 1})
+
+    def test_rejects_zero_and_negative(self):
+        for bad in (0, -1):
+            with self.subTest(value=bad):
+                with self.assertRaisesRegex(EmbeddingError, "positive integer"):
+                    validate_limits({"max_documents": bad})
+
+    def test_rejects_non_int(self):
+        for bad in (3.14, "10", True):
+            with self.subTest(value=bad):
+                with self.assertRaisesRegex(EmbeddingError, "positive integer"):
+                    validate_limits({"max_documents": bad})
+
+    def test_rejects_unknown_keys(self):
+        with self.assertRaisesRegex(EmbeddingError, "unknown limit"):
+            validate_limits({"max_documents": 10, "bogus": 1})
+
+    def test_rejects_non_dict(self):
+        with self.assertRaisesRegex(EmbeddingError, "must be an object"):
+            validate_limits([1, 2])
+
+    # -- continuation token encoding/decoding ----------------------------
+
+    def test_round_trip(self):
+        token = encode_continuation_token(r"C:\Lab\Data", 42)
+        self.assertIsInstance(token, str)
+        path, cursor = decode_continuation_token(token)
+        self.assertEqual(path, r"C:\Lab\Data")
+        self.assertEqual(cursor, 42)
+
+    def test_round_trip_unicode_path(self):
+        token = encode_continuation_token("/données/été", 0)
+        path, cursor = decode_continuation_token(token)
+        self.assertEqual(path, "/données/été")
+        self.assertEqual(cursor, 0)
+
+    def test_rejects_invalid_token(self):
+        for bad in (None, 123, "", "x" * 2049, "!!!"):
+            with self.subTest(value=bad):
+                with self.assertRaises(EmbeddingError):
+                    decode_continuation_token(bad)
+
+    def test_rejects_wrong_version(self):
+        import base64
+        payload = "v99\0path\0123"
+        token = base64.urlsafe_b64encode(payload.encode()).rstrip(b"=").decode()
+        with self.assertRaisesRegex(EmbeddingError, "version"):
+            decode_continuation_token(token)
+
+    # -- plugin_request with limits and continuation ---------------------
+
+    def test_request_carries_merged_limits(self):
+        req = plugin_request(CONFIG, ["C:\\a.txt"], limits={"max_documents": 64})
+        payload = json.loads(req["input"])
+        self.assertEqual(payload["limits"]["max_documents"], 64)
+        self.assertEqual(payload["limits"]["max_depth"], DEFAULT_LIMITS["max_depth"])
+        self.assertNotIn("continuation_token", payload)
+        self.assertNotIn("omit_vectors", payload)
+
+    def test_request_with_continuation_token(self):
+        token = encode_continuation_token(r"C:\Lab", 10)
+        req = plugin_request(CONFIG, [], continuation_token=token)
+        payload = json.loads(req["input"])
+        self.assertEqual(payload["continuation_token"], token)
+        self.assertEqual(payload["documents"], [])
+
+    def test_request_with_omit_vectors(self):
+        req = plugin_request(CONFIG, ["C:\\a.txt"], omit_vectors=True)
+        payload = json.loads(req["input"])
+        self.assertIs(payload["omit_vectors"], True)
+
+    def test_request_without_continuation_rejects_empty_docs(self):
+        with self.assertRaises(EmbeddingError):
+            plugin_request(CONFIG, [])
+
+    def test_request_respects_custom_max_documents(self):
+        docs = [f"C:\\f{i}.txt" for i in range(64)]
+        req = plugin_request(CONFIG, docs, limits={"max_documents": 64})
+        payload = json.loads(req["input"])
+        self.assertEqual(len(payload["documents"]), 64)
+
+    def test_request_rejects_over_custom_max_documents(self):
+        docs = [f"C:\\f{i}.txt" for i in range(65)]
+        with self.assertRaises(EmbeddingError):
+            plugin_request(CONFIG, docs, limits={"max_documents": 64})
+
+    # -- result_payload with continuation --------------------------------
+
+    def test_result_with_continuation_fields(self):
+        token = encode_continuation_token(r"C:\Lab", 32)
+        event = output_event(has_more=True, continuation_token=token)
+        result = result_payload(event)
+        self.assertIs(result["has_more"], True)
+        self.assertEqual(result["continuation_token"], token)
+
+    def test_result_without_continuation_fields(self):
+        result = result_payload(output_event())
+        self.assertNotIn("has_more", result)
+        self.assertNotIn("continuation_token", result)
+
+    def test_result_rejects_bad_has_more(self):
+        event = output_event()
+        data = json.loads(event["body"])
+        data["has_more"] = "yes"
+        event["body"] = json.dumps(data)
+        with self.assertRaisesRegex(EmbeddingError, "has_more"):
+            result_payload(event)
+
+    def test_result_accepts_high_document_count_within_ceiling(self):
+        event = output_event()
+        data = json.loads(event["body"])
+        data["results"] = [{"path": f"C:\\f{i}.txt", "embedding": [0.5, 0.5]}
+                           for i in range(HARD_CEILINGS["max_documents"])]
+        event["body"] = json.dumps(data)
+        result = result_payload(event)
+        self.assertEqual(len(result["results"]), HARD_CEILINGS["max_documents"])
+
+    # -- embedding_api run handler with new fields -----------------------
+
+    def test_api_run_passes_limits_and_continuation(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            token = encode_continuation_token(r"C:\Lab", 5)
+            queued = []
+
+            def fake_queue(session_ref, request):
+                queued.append(request)
+                return 200, {"ok": True}
+
+            status, _ = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s1",
+                 "documents": [], "continuation_token": token,
+                 "limits": {"max_documents": 100}, "omit_vectors": True},
+                queue=fake_queue,
+            )
+            self.assertEqual(status, 200)
+            payload = json.loads(queued[0]["input"])
+            self.assertEqual(payload["continuation_token"], token)
+            self.assertEqual(payload["limits"]["max_documents"], 100)
+            self.assertIs(payload["omit_vectors"], True)
+            self.assertEqual(payload["documents"], [])
+
+    def test_api_run_rejects_bad_omit_vectors(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            status, body = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s1",
+                 "documents": ["C:\\a.txt"], "omit_vectors": "yes"},
+                queue=lambda *a: (200, {"ok": True}),
+            )
+            self.assertEqual(status, 400)
+
+    # -- CLI parser picks up new flags -----------------------------------
+
+    def test_cli_parser_has_limit_and_continuation_flags(self):
+        parser = build_parser()
+        args = parser.parse_args([
+            "embeddings", "run", "strategy", "--session", "s1",
+            "--document", "C:\\a.txt",
+            "--max-file-bytes", "1048576",
+            "--max-documents", "64",
+            "--max-depth", "4",
+            "--continuation-token", "abc123",
+            "--omit-vectors",
+        ])
+        self.assertEqual(args.max_file_bytes, 1048576)
+        self.assertEqual(args.max_documents, 64)
+        self.assertEqual(args.max_depth, 4)
+        self.assertEqual(args.continuation_token, "abc123")
+        self.assertTrue(args.omit_vectors)
+
+    # -- OPENAI_TOOLS schema includes new fields -------------------------
+
+    def test_openai_schema_includes_limits_and_continuation(self):
+        tool = next(t["function"] for t in OPENAI_TOOLS if t["function"]["name"] == "run_embeddings")
+        props = tool["parameters"]["properties"]
+        self.assertIn("limits", props)
+        self.assertIn("max_documents", props["limits"]["properties"])
+        self.assertIn("continuation_token", props)
+        self.assertIn("omit_vectors", props)

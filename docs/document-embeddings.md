@@ -181,14 +181,57 @@ A profile contains:
   (0 to 1, default 0 = disabled) additionally requires the classification
   score to reach the threshold.
 
-Each run supplies one to 32 document paths, and each path may be a file or a
-directory: the plugin enumerates listed directories itself, keeping supported
-files up to the 32-document limit, and fails explicitly past it. The complete
-serialized plugin input must fit **4096 UTF-8 bytes**; oversize batches are
-rejected before queuing rather than silently truncated. Model/tokenizer
-compatibility, CPU graph constraints, supported file formats, per-document
-limits, and directory enumeration rules remain
-as specified by the
+Each run supplies one to `max_documents` document paths (default 32), and each
+path may be a file or a directory: the plugin enumerates listed directories
+itself. The complete serialized plugin input must fit **4096 UTF-8 bytes**;
+oversize batches are rejected before queuing rather than silently truncated.
+
+### Per-request limits
+
+All surfaces (REST, CLI, MCP, WebUI) accept an optional `limits` object with
+five integer keys. Omitted keys use the default; values above the hard ceiling
+or below 1 are rejected.
+
+| Key | Default | Hard ceiling | Purpose |
+| --- | ---: | ---: | --- |
+| `max_file_bytes` | 20 MiB | 64 MiB | Maximum size per input file |
+| `max_docx_xml_bytes` | 8 MiB | 32 MiB | Maximum decompressed XML per DOCX |
+| `max_tokens_per_document` | 65 536 | 262 144 | Token budget per document |
+| `max_documents` | 32 | 256 | Documents per batch |
+| `max_depth` | 8 | 16 | Directory recursion depth |
+
+CLI flags: `--max-file-bytes`, `--max-docx-xml-bytes`, `--max-tokens-per-document`,
+`--max-documents`, `--max-depth`. The WebUI exposes them in a collapsible
+**Limits** section under the run controls.
+
+### Batch continuation
+
+When a directory contains more files than one batch allows, the plugin may
+return `has_more: true` and a `continuation_token` in the result. Pass that
+token back as `continuation_token` with an empty or additional document list to
+resume from where the previous batch left off. The token is an opaque
+base64url-encoded string carrying the directory path and cursor position.
+
+```bash
+python rmm_cli.py embeddings run strategy --session SESSION_ID \
+  --document 'C:\Lab' --max-documents 64
+
+# If the result contains continuation_token:
+python rmm_cli.py embeddings run strategy --session SESSION_ID \
+  --continuation-token TOKEN_FROM_RESULT
+```
+
+The WebUI shows a **Continue batch** button when a continuation token is
+available. MCP and OPENAI tool schemas include `continuation_token`.
+
+### Omit vectors
+
+Pass `omit_vectors: true` (CLI `--omit-vectors`) when only classifications
+are needed. The plugin skips vector output, reducing response size and
+execution time. The WebUI includes an **Omit vectors** checkbox.
+
+Model/tokenizer compatibility, CPU graph constraints, supported file formats,
+per-document limits, and directory enumeration rules remain as specified by the
 [DLL guide](https://github.com/CyrilleFranchet/Minimal-RMM-plugins/blob/feature/autonomous-document-embeddings/docs/document-embeddings.md).
 Text, Markdown, CSV, JSON, logs, and DOCX are supported; PDF/OCR is not.
 
@@ -309,7 +352,8 @@ inspect the matching session output and per-document errors.
 AI/MCP output now omits embedding vectors whether copying is enabled or not.
 `compact_embedding_payload` recognizes validated plugin output and produces
 a separate tool-facing projection. It retains model/revision, document paths,
-classification labels and cosine scores, copy paths, and errors. Successful
+classification labels and cosine scores, copy paths, errors, and continuation
+fields (`has_more`, `continuation_token`) when present. Successful
 rows include `embedding_dimensions`; the result includes `vectors_omitted`,
 `document_count`, `error_count`, and `copied_count`.
 `document_count` counts returned result rows, including enumeration/error rows;
@@ -362,7 +406,7 @@ established by the service, never by a `user_id` or namespace in input JSON.
 | `GET /api/v1/embeddings/profiles/{name}` | Full `record` | `embedding_profiles(action="get", name=…)` |
 | `POST /api/v1/embeddings/profiles/{name}` | `{ "config": { … } }` | `embedding_profiles(action="save", name=…, config=…)` |
 | `DELETE /api/v1/embeddings/profiles/{name}` | `{ "ok": true }` | `embedding_profiles(action="delete", name=…)` |
-| `POST /api/v1/embeddings/run` | `{ "session_ref", "profile", "documents": […] }` | `run_embeddings` |
+| `POST /api/v1/embeddings/run` | `{ "session_ref", "profile", "documents": […], "limits"?: {…}, "continuation_token"?: "…", "omit_vectors"?: bool }` | `run_embeddings` |
 | `GET /api/v1/embeddings/results` | Collection metadata | `embedding_results(action="list")` |
 | `GET /api/v1/embeddings/results/{id}` | Full `record`, including `result` | `embedding_results(action="get", name=…)` |
 | `POST /api/v1/embeddings/results` | `{ "session_ref", "event_id": 42 }` | `embedding_results(action="save", session_ref=…, event_id=42)` |
@@ -381,6 +425,9 @@ a workspace-local error; there is no shared server-owned profile fallback.
 | `EmbeddingError` | Invalid configuration/request/result error |
 | `encode`, `text`, `fields` | Strict JSON, bounded UTF-8 strings, and field allowlists |
 | `profile_config`, `plugin_request`, `result_payload` | Normalize profiles, bound final requests, validate selected output |
+| `validate_limits` | Merge optional per-request limits with defaults, reject values above hard ceilings |
+| `encode_continuation_token`, `decode_continuation_token` | Base64url token encoding/decoding for batch continuation |
+| `DEFAULT_LIMITS`, `HARD_CEILINGS` | Per-request limit defaults and hard ceilings |
 | `DEFAULT_PROFILE_PATH`, `default_profile` | Locate, read, and validate the canonical repository preset independently of the working directory |
 | `EmbeddingStore.__init__`, `close` | Owner-only SQLite setup and connection lifecycle |
 | `EmbeddingStore.get`, `put`, `delete` | Parameterized record access and atomic writes |
@@ -402,7 +449,7 @@ a workspace-local error; there is no shared server-owned profile fallback.
 | JS `refreshProfiles`, `refreshResults` | Load saved data and create safe text-only result controls |
 | `_check_embedding_contract` | Check editor HTML/controller/documentation wiring in `make check` |
 | JS test `fixture`, `Element`, `request`, `get`, `click`, `change`, `label` | Minimal DOM/API adapter and editable label access for controller tests without a browser |
-| `EmbeddingValidationTests`, `EmbeddingWorkspaceTests`, `EmbeddingServerTests`, `output_event` | Validation, reopen persistence, owner isolation, exact-event selection, HTTP/CLI/server checks |
+| `EmbeddingValidationTests`, `EmbeddingWorkspaceTests`, `EmbeddingServerTests`, `EmbeddingLimitsAndContinuationTests`, `output_event` | Validation, reopen persistence, owner isolation, exact-event selection, HTTP/CLI/server checks, configurable limits, continuation tokens, omit_vectors |
 
 `EmbeddingWorkspaceTests.test_cli_copy_profile_directory_run_and_result_round_trip`
 exercises CLI profile import/export/reimport, directory and UNC dispatch, and
