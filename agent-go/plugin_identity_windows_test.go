@@ -18,11 +18,13 @@ import (
 
 func resetPluginIdentitySeams(t *testing.T) {
 	t.Helper()
+	savedPrivilegeHeld := commandTokenPrivilegeHeld
 	t.Cleanup(func() {
 		pluginThreadToken = openPluginThreadToken
 		pluginPrimaryToken = duplicatePluginPrimaryToken
 		pluginStart = (*exec.Cmd).Start
 		pluginRestoreToken = restorePluginThreadToken
+		commandTokenPrivilegeHeld = savedPrivilegeHeld
 		identityBoundaryFault.Store(false)
 	})
 }
@@ -95,6 +97,9 @@ func TestPluginIdentityDuplicateFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rev2selfAction()
+	// Pin the privilege check so the code reaches the DuplicateTokenEx seam
+	// instead of short-circuiting through the logon fallback path.
+	commandTokenPrivilegeHeld = func() bool { return true }
 	pluginPrimaryToken = func(syscall.Token) (syscall.Token, error) { return 0, syscall.ERROR_ACCESS_DENIED }
 	pluginStart = func(*exec.Cmd) error { t.Fatal("started despite duplication failure"); return nil }
 	if err := runPluginCommand(exec.Command("unused")); !errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
@@ -108,6 +113,9 @@ func TestPluginIdentityStartFailureRestoresActualToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rev2selfAction()
+	// Pin the privilege check so the code reaches the Start seam instead of
+	// short-circuiting through the logon fallback path.
+	commandTokenPrivilegeHeld = func() bool { return true }
 	restored, starts := false, 0
 	pluginStart = func(cmd *exec.Cmd) error {
 		starts++
@@ -173,6 +181,10 @@ func TestPluginIdentityNativeChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Pin the privilege check so the code reaches the Start seam; on machines
+	// without SeAssignPrimaryTokenPrivilege this test falls through to the
+	// t.Skip below (Errno 1314) rather than short-circuiting via logon fallback.
+	commandTokenPrivilegeHeld = func() bool { return true }
 	// This test intentionally ignores global activeToken: launch must consult
 	// the actual thread token rather than the operator-state variables.
 	tokenMu.Lock()

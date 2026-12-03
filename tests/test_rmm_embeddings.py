@@ -470,8 +470,16 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
     def test_rejects_non_int(self):
         for bad in (3.14, "10", True):
             with self.subTest(value=bad):
-                with self.assertRaisesRegex(EmbeddingError, "positive integer"):
+                with self.assertRaisesRegex(EmbeddingError, "integer"):
                     validate_limits({"max_documents": bad})
+
+    def test_max_tokens_per_document_zero_means_disabled(self):
+        """Zero is valid for max_tokens_per_document (opt-in disabled)."""
+        merged = validate_limits({"max_tokens_per_document": 0})
+        self.assertEqual(merged["max_tokens_per_document"], 0)
+        # Zero is NOT valid for other limits.
+        with self.assertRaisesRegex(EmbeddingError, "positive integer"):
+            validate_limits({"max_file_bytes": 0})
 
     def test_rejects_unknown_keys(self):
         with self.assertRaisesRegex(EmbeddingError, "unknown limit"):
@@ -484,16 +492,20 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
     # -- continuation token encoding/decoding ----------------------------
 
     def test_round_trip(self):
-        token = encode_continuation_token(r"C:\Lab\Data", 42)
+        paths = [r"C:\Lab\Data", r"C:\Lab\Other"]
+        token = encode_continuation_token(paths, 42)
         self.assertIsInstance(token, str)
-        path, cursor = decode_continuation_token(token)
-        self.assertEqual(path, r"C:\Lab\Data")
+        path_hash, cursor = decode_continuation_token(token)
+        from rmm_embeddings import _hash_document_paths
+        self.assertEqual(path_hash, _hash_document_paths(paths))
         self.assertEqual(cursor, 42)
 
     def test_round_trip_unicode_path(self):
-        token = encode_continuation_token("/données/été", 0)
-        path, cursor = decode_continuation_token(token)
-        self.assertEqual(path, "/données/été")
+        paths = ["/données/été"]
+        token = encode_continuation_token(paths, 0)
+        path_hash, cursor = decode_continuation_token(token)
+        from rmm_embeddings import _hash_document_paths
+        self.assertEqual(path_hash, _hash_document_paths(paths))
         self.assertEqual(cursor, 0)
 
     def test_rejects_invalid_token(self):
@@ -528,16 +540,30 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
         self.assertNotIn("omit_vectors", payload)
 
     def test_request_with_continuation_token(self):
-        token = encode_continuation_token(r"C:\Lab", 10)
-        req = plugin_request(CONFIG, [], continuation_token=token)
+        docs = [r"C:\Lab"]
+        token = encode_continuation_token(docs, 10)
+        req = plugin_request(CONFIG, docs, continuation_token=token)
         payload = json.loads(req["input"])
         self.assertEqual(payload["continuation_token"], token)
-        self.assertEqual(payload["documents"], [])
+        self.assertEqual(payload["documents"], docs)
 
     def test_request_with_omit_vectors(self):
         req = plugin_request(CONFIG, ["C:\\a.txt"], omit_vectors=True)
         payload = json.loads(req["input"])
         self.assertIs(payload["omit_vectors"], True)
+
+    def test_request_omit_vectors_requires_labels(self):
+        """omit_vectors without labels produces no useful output."""
+        no_labels = copy.deepcopy(CONFIG)
+        no_labels["labels"] = []
+        no_labels["copy_documents"] = False
+        no_labels["copy_labels"] = []
+        no_labels["copy_threshold"] = 0
+        with self.assertRaisesRegex(EmbeddingError, "omit_vectors requires"):
+            plugin_request(no_labels, ["C:\\a.txt"], omit_vectors=True)
+        # With labels it works fine.
+        req = plugin_request(CONFIG, ["C:\\a.txt"], omit_vectors=True)
+        self.assertIs(json.loads(req["input"])["omit_vectors"], True)
 
     def test_request_without_continuation_rejects_empty_docs(self):
         with self.assertRaises(EmbeddingError):
@@ -557,7 +583,7 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
     # -- result_payload with continuation --------------------------------
 
     def test_result_with_continuation_fields(self):
-        token = encode_continuation_token(r"C:\Lab", 32)
+        token = encode_continuation_token([r"C:\Lab"], 32)
         event = output_event(has_more=True, continuation_token=token)
         result = result_payload(event)
         self.assertIs(result["has_more"], True)
@@ -632,7 +658,8 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
             store = EmbeddingStore(Path(root) / "embeddings.db")
             self.addCleanup(store.close)
             embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
-            token = encode_continuation_token(r"C:\Lab", 5)
+            docs = [r"C:\Lab"]
+            token = encode_continuation_token(docs, 5)
             queued = []
 
             def fake_queue(session_ref, request):
@@ -642,7 +669,7 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
             status, _ = embedding_api(
                 store, "POST", ["embeddings", "run"],
                 {"profile": "strategy", "session_ref": "s1",
-                 "documents": [], "continuation_token": token,
+                 "documents": docs, "continuation_token": token,
                  "limits": {"max_documents": 100}, "omit_vectors": True},
                 queue=fake_queue,
             )
@@ -651,7 +678,7 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
             self.assertEqual(payload["continuation_token"], token)
             self.assertEqual(payload["limits"]["max_documents"], 100)
             self.assertIs(payload["omit_vectors"], True)
-            self.assertEqual(payload["documents"], [])
+            self.assertEqual(payload["documents"], docs)
 
     def test_api_run_rejects_bad_omit_vectors(self):
         with tempfile.TemporaryDirectory() as root:

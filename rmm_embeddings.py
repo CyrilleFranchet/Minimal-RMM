@@ -23,7 +23,7 @@ REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 DEFAULT_LIMITS = {
     "max_file_bytes": 20 * 1024 * 1024,       # 20 MiB source file
     "max_docx_xml_bytes": 8 * 1024 * 1024,     # 8 MiB uncompressed DOCX XML
-    "max_tokens_per_document": 65_536,
+    "max_tokens_per_document": 0,              # 0 = disabled; callers opt in
     "max_documents": 32,
     "max_depth": 8,
 }
@@ -36,8 +36,10 @@ HARD_CEILINGS = {
 }
 LIMIT_KEYS = tuple(DEFAULT_LIMITS)
 
-# Continuation token encoding: base64url of ``path\0cursor``
-CONTINUATION_VERSION = "v1"
+# Continuation token encoding: base64url of ``v2\0sha256_hex_prefix\0cursor``.
+# v1 used ``v1\0single_path\0cursor``; v2 uses a SHA-256 hash of all ordered
+# paths, so reordering or changing any path invalidates the token.
+CONTINUATION_VERSION = "v2"
 
 # Features that require a plugin build containing the matching decoder.
 # The plugin is a companion DLL built from the agent-go tree; until the
@@ -46,7 +48,9 @@ CONTINUATION_VERSION = "v1"
 # options behind this set so the Python side can give a clear diagnostic
 # instead of forwarding the opaque plugin rejection.
 _PLUGIN_EXTENDED_FIELDS = frozenset(("limits", "continuation_token", "omit_vectors"))
-_PLUGIN_EXTENDED_FIELDS_SUPPORTED = False  # flip after the plugin is rebuilt
+_PLUGIN_EXTENDED_FIELDS_SUPPORTED = os.environ.get(
+    "RMM_PLUGIN_EXTENDED_EMBEDDINGS", ""
+).lower() in ("1", "true", "yes")
 
 
 class EmbeddingError(ValueError):
@@ -72,7 +76,16 @@ def validate_limits(limits):
         if key not in limits:
             continue
         value = limits[key]
-        if type(value) is not int or value < 1:
+        if type(value) is not int:
+            raise EmbeddingError(f"limits.{key} must be an integer")
+        # max_tokens_per_document accepts 0 (disabled); all other limits
+        # must be at least 1 — a zero-byte file limit or zero-document
+        # batch is nonsensical and the plugin would silently substitute
+        # its compiled default, hiding the caller's intent.
+        min_val = 0 if key == "max_tokens_per_document" else 1
+        if value < min_val:
+            if key == "max_tokens_per_document":
+                raise EmbeddingError(f"limits.{key} must be a non-negative integer (0 disables)")
             raise EmbeddingError(f"limits.{key} must be a positive integer")
         if value > HARD_CEILINGS[key]:
             raise EmbeddingError(f"limits.{key} exceeds the hard ceiling of {HARD_CEILINGS[key]}")
@@ -80,14 +93,28 @@ def validate_limits(limits):
     return merged
 
 
-def encode_continuation_token(path, cursor):
-    """Encode a continuation token for resuming directory enumeration."""
-    payload = f"{CONTINUATION_VERSION}\0{path}\0{cursor}"
+def _hash_document_paths(paths):
+    """SHA-256 hex prefix of ordered paths, matching the Go plugin's hashDocumentPaths."""
+    import hashlib
+    h = hashlib.sha256()
+    for i, p in enumerate(paths):
+        if i > 0:
+            h.update(b"\x00")
+        h.update(p.encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def encode_continuation_token(paths, cursor):
+    """Encode a v2 continuation token for resuming directory enumeration.
+
+    *paths* is the full ordered document path list (not a single path).
+    """
+    payload = f"v2\0{_hash_document_paths(paths)}\0{cursor}"
     return base64.urlsafe_b64encode(payload.encode("utf-8")).rstrip(b"=").decode("ascii")
 
 
 def decode_continuation_token(token):
-    """Decode and validate a continuation token.  Returns ``(path, cursor)``."""
+    """Decode and validate a continuation token.  Returns ``(path_hash, cursor)``."""
     if not isinstance(token, str) or len(token) > 2048:
         raise EmbeddingError("invalid continuation_token")
     try:
@@ -96,7 +123,7 @@ def decode_continuation_token(token):
     except Exception:
         raise EmbeddingError("invalid continuation_token encoding")
     parts = raw.split("\0", 2)
-    if len(parts) != 3 or parts[0] != CONTINUATION_VERSION:
+    if len(parts) != 3 or parts[0] not in ("v1", "v2"):
         raise EmbeddingError("invalid continuation_token version")
     return parts[1], int(parts[2])
 
@@ -202,12 +229,13 @@ def plugin_request(config, documents, limits=None, continuation_token=None, omit
     max_docs = merged_limits["max_documents"]
     if continuation_token is not None:
         text(continuation_token, "continuation_token", 2048)
-        # When continuing, documents list may be empty (the token carries the path).
-        if not isinstance(documents, list) or len(documents) > max_docs:
-            raise EmbeddingError(f"provide zero to {max_docs} document paths with a continuation token")
-    else:
-        if not isinstance(documents, list) or not 1 <= len(documents) <= max_docs:
-            raise EmbeddingError(f"provide one to {max_docs} document paths")
+    # Documents are always required — the continuation token identifies the
+    # path set by hash, and the plugin re-expands from the cursor position.
+    if not isinstance(documents, list) or not documents:
+        raise EmbeddingError("provide at least one document path")
+    if len(documents) > max_docs:
+        raise EmbeddingError(
+            f"document list exceeds the {max_docs}-document limit")
     for path in documents:
         text(path, "document path", 1024)
     payload = {**profile_config(config), "documents": documents}
@@ -225,6 +253,10 @@ def plugin_request(config, documents, limits=None, continuation_token=None, omit
     if continuation_token is not None:
         payload["continuation_token"] = continuation_token
     if omit_vectors:
+        if not config.get("labels"):
+            raise EmbeddingError(
+                "omit_vectors requires at least one label; "
+                "without labels there is no useful output")
         payload["omit_vectors"] = True
     value = encode(payload)
     if len(value.encode("utf-8")) > 4096:
