@@ -140,13 +140,22 @@ func startPluginCommand(cmd *exec.Cmd) error {
 		// stored make_token handle — a mismatched thread identity must not
 		// be silently replaced by the stored credentials.
 		if !commandTokenPrivilegeHeld() {
+			// Hold the lock through the stored-token LUID read so a
+			// concurrent token replacement cannot close the handle
+			// between the copy and the GetTokenInformation call.
+			// The thread token is owned by this goroutine (opened above,
+			// deferred close below) and needs no lock protection.
 			tokenMu.Lock()
 			creds := spawnCredentials
 			storedToken := activeToken
+			var storedLUID uint64
+			var sErr error
+			if creds.user != "" && storedToken != 0 {
+				storedLUID, sErr = tokenAuthLUID(storedToken)
+			}
 			tokenMu.Unlock()
 			if creds.user != "" && storedToken != 0 {
 				threadLUID, tErr := tokenAuthLUID(token)
-				storedLUID, sErr := tokenAuthLUID(storedToken)
 				if tErr == nil && sErr == nil && threadLUID == storedLUID {
 					return &pluginNeedsLogonError{creds: creds}
 				}

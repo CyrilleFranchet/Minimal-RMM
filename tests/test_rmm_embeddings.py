@@ -12,6 +12,7 @@ from http.server import ThreadingHTTPServer
 from rmm_embeddings import (EmbeddingError, EmbeddingStore, default_profile, embedding_api, profile_config,
                              plugin_request, result_payload, validate_limits, encode_continuation_token,
                              decode_continuation_token, DEFAULT_LIMITS, HARD_CEILINGS)
+import rmm_embeddings as _rmm_embeddings_mod
 from rmm_tools import tool_embedding_profiles, tool_run_embeddings, tool_embedding_results, OPENAI_TOOLS
 from rmm_cli import RmmApiClient, build_parser
 from server_rmm import RMMHandler
@@ -420,6 +421,26 @@ class EmbeddingServerTests(unittest.TestCase):
 class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
     """Validate configurable limits, continuation tokens, and omit_vectors."""
 
+    def setUp(self):
+        # Enable extended fields for tests that exercise them.
+        self._orig = _rmm_embeddings_mod._PLUGIN_EXTENDED_FIELDS_SUPPORTED
+        _rmm_embeddings_mod._PLUGIN_EXTENDED_FIELDS_SUPPORTED = True
+
+    def tearDown(self):
+        _rmm_embeddings_mod._PLUGIN_EXTENDED_FIELDS_SUPPORTED = self._orig
+
+    # -- plugin gate -----------------------------------------------------
+
+    def test_extended_fields_rejected_when_plugin_unsupported(self):
+        _rmm_embeddings_mod._PLUGIN_EXTENDED_FIELDS_SUPPORTED = False
+        with self.assertRaisesRegex(EmbeddingError, "deployed plugin"):
+            plugin_request(CONFIG, ["C:\\a.txt"], limits={"max_documents": 8})
+        with self.assertRaisesRegex(EmbeddingError, "deployed plugin"):
+            plugin_request(CONFIG, ["C:\\a.txt"], omit_vectors=True)
+        # Default request (no extended fields) must still work.
+        req = plugin_request(CONFIG, ["C:\\a.txt"])
+        self.assertIn("input", req)
+
     # -- validate_limits -------------------------------------------------
 
     def test_none_returns_defaults(self):
@@ -563,6 +584,46 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
         event["body"] = json.dumps(data)
         result = result_payload(event)
         self.assertEqual(len(result["results"]), HARD_CEILINGS["max_documents"])
+
+    # -- result_payload with omit_vectors (classification-only rows) -----
+
+    def test_result_accepts_classification_only_rows(self):
+        """omit_vectors mode: rows have classification but no embedding."""
+        event = output_event()
+        data = json.loads(event["body"])
+        for row in data["results"]:
+            if "error" not in row:
+                row.pop("embedding", None)
+                row["classification"] = {"label": "sensitive", "score": 0.95}
+        event["body"] = json.dumps(data)
+        result = result_payload(event)
+        for row in result["results"]:
+            if "error" not in row:
+                self.assertNotIn("embedding", row)
+                self.assertIn("classification", row)
+
+    def test_result_rejects_row_with_neither_embedding_nor_classification(self):
+        """A successful row must have at least one of embedding or classification."""
+        event = output_event()
+        data = json.loads(event["body"])
+        data["results"] = [{"path": r"C:\a.txt"}]
+        event["body"] = json.dumps(data)
+        with self.assertRaisesRegex(EmbeddingError, "neither embedding nor classification"):
+            result_payload(event)
+
+    def test_result_mixed_embedding_and_classification_only(self):
+        """Some rows have vectors, some are classification-only — both accepted."""
+        event = output_event()
+        data = json.loads(event["body"])
+        data["results"] = [
+            {"path": r"C:\a.txt", "embedding": [0.1, 0.2], "classification": {"label": "public", "score": 0.7}},
+            {"path": r"C:\b.txt", "classification": {"label": "sensitive", "score": 0.9}},
+        ]
+        event["body"] = json.dumps(data)
+        result = result_payload(event)
+        self.assertEqual(len(result["results"]), 2)
+        self.assertIn("embedding", result["results"][0])
+        self.assertNotIn("embedding", result["results"][1])
 
     # -- embedding_api run handler with new fields -----------------------
 

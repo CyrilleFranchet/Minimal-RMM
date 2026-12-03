@@ -39,6 +39,15 @@ LIMIT_KEYS = tuple(DEFAULT_LIMITS)
 # Continuation token encoding: base64url of ``path\0cursor``
 CONTINUATION_VERSION = "v1"
 
+# Features that require a plugin build containing the matching decoder.
+# The plugin is a companion DLL built from the agent-go tree; until the
+# CI pipeline produces a build that understands a field, sending it
+# produces a "rejected unknown field" error from the plugin.  Gate new
+# options behind this set so the Python side can give a clear diagnostic
+# instead of forwarding the opaque plugin rejection.
+_PLUGIN_EXTENDED_FIELDS = frozenset(("limits", "continuation_token", "omit_vectors"))
+_PLUGIN_EXTENDED_FIELDS_SUPPORTED = False  # flip after the plugin is rebuilt
+
 
 class EmbeddingError(ValueError):
     """Invalid embedding configuration, request, or result."""
@@ -206,6 +215,11 @@ def plugin_request(config, documents, limits=None, continuation_token=None, omit
     # companion plugin's request decoder rejects unknown fields, so sending
     # ``limits`` unconditionally breaks backward compatibility with plugins
     # that predate the configurable-limits feature.
+    has_extended = limits is not None or continuation_token is not None or omit_vectors
+    if has_extended and not _PLUGIN_EXTENDED_FIELDS_SUPPORTED:
+        raise EmbeddingError(
+            "the deployed plugin does not yet support limits, continuation, "
+            "or omit_vectors — rebuild the plugin from the current agent-go tree")
     if limits is not None:
         payload["limits"] = merged_limits
     if continuation_token is not None:
@@ -266,13 +280,16 @@ def result_payload(event):
         embedded += 1
         if embedded > HARD_CEILINGS["max_documents"]:
             raise EmbeddingError("too many embedded documents")
-        if not isinstance(vector, list) or not 1 <= len(vector) <= 4096 or any(type(v) not in (int, float) or abs(v) > 3.4028235e38 or not math.isfinite(v) for v in vector):
-            raise EmbeddingError("invalid embedding vector")
+        # vector is optional: omit_vectors mode produces classification-only
+        # rows with no embedding field.  When present, validate fully.
+        if vector is not None:
+            if not isinstance(vector, list) or not 1 <= len(vector) <= 4096 or any(type(v) not in (int, float) or abs(v) > 3.4028235e38 or not math.isfinite(v) for v in vector):
+                raise EmbeddingError("invalid embedding vector")
+            if dimension is not None and dimension != len(vector):
+                raise EmbeddingError("inconsistent embedding dimensions")
+            dimension = len(vector)
         if row.get("copied_to") is not None:
             text(row["copied_to"], "copied path", 1024)
-        if dimension is not None and dimension != len(vector):
-            raise EmbeddingError("inconsistent embedding dimensions")
-        dimension = len(vector)
         classification = row.get("classification")
         if classification is not None:
             fields(classification, ("label", "score"), "classification")
@@ -280,6 +297,11 @@ def result_payload(event):
             score = classification.get("score")
             if type(score) not in (int, float) or abs(score) > 1.0001 or not math.isfinite(score):
                 raise EmbeddingError("invalid cosine score")
+        # Classification-only rows (omit_vectors) must still carry a
+        # classification — a row with neither embedding nor classification
+        # and no error is meaningless.
+        if vector is None and classification is None:
+            raise EmbeddingError("document result has neither embedding nor classification")
     return value
 
 
