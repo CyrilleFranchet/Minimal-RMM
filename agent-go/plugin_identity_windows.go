@@ -20,7 +20,7 @@ var (
 )
 
 // errPluginNeedsLogon signals that the plugin child cannot be started with
-// CreateProcessAsUser (SeAssignPrimaryTokenPrivilege absent) but stored
+// CreateProcessAsUser but stored
 // make_token credentials are available for a CreateProcessWithLogonW fallback.
 // The credentials are captured atomically with the identity check to prevent
 // a TOCTOU race where concurrent credential changes could cause the fallback
@@ -34,7 +34,7 @@ type pluginNeedsLogonError struct {
 	creds winrmCredentials
 }
 
-func (e *pluginNeedsLogonError) Error() string { return errPluginNeedsLogon.Error() }
+func (e *pluginNeedsLogonError) Error() string        { return errPluginNeedsLogon.Error() }
 func (e *pluginNeedsLogonError) Is(target error) bool { return target == errPluginNeedsLogon }
 
 // logonCredsFromError extracts the snapshotted credentials from a
@@ -132,40 +132,6 @@ func startPluginCommand(cmd *exec.Cmd) error {
 	cmd.SysProcAttr = &attributes
 	if token != 0 {
 		defer token.Close()
-		// If the process lacks SeAssignPrimaryTokenPrivilege, the
-		// DuplicateTokenEx→CreateProcessAsUser path will fail. When
-		// make_token stored plaintext credentials, signal the caller to
-		// fall back to CreateProcessWithLogonW instead of failing outright.
-		// Verify the thread token belongs to the same logon session as the
-		// stored make_token handle — a mismatched thread identity must not
-		// be silently replaced by the stored credentials.
-		if !commandTokenPrivilegeHeld() {
-			// Hold the lock through the stored-token LUID read so a
-			// concurrent token replacement cannot close the handle
-			// between the copy and the GetTokenInformation call.
-			// The thread token is owned by this goroutine (opened above,
-			// deferred close below) and needs no lock protection.
-			tokenMu.Lock()
-			creds := spawnCredentials
-			storedToken := activeToken
-			var storedLUID uint64
-			var sErr error
-			if creds.user != "" && storedToken != 0 {
-				storedLUID, sErr = tokenAuthLUID(storedToken)
-			}
-			tokenMu.Unlock()
-			if creds.user != "" && storedToken != 0 {
-				threadLUID, tErr := tokenAuthLUID(token)
-				if tErr == nil && sErr == nil && threadLUID == storedLUID {
-					return &pluginNeedsLogonError{creds: creds}
-				}
-				// LUID mismatch or unreadable: the thread identity does not
-				// correspond to the stored credentials. Fall through to the
-				// normal CreateProcessAsUser path, which will likely fail
-				// with ERROR_PRIVILEGE_NOT_HELD — that is the correct outcome
-				// when the caller's identity is unknown.
-			}
-		}
 		primary, err := pluginPrimaryToken(token)
 		if err != nil {
 			return fmt.Errorf("prepare plugin child identity: %w", err)
@@ -190,6 +156,23 @@ func startPluginCommand(cmd *exec.Cmd) error {
 	runtime.UnlockOSThread()
 	unlock = false
 	if startErr != nil {
+		if token != 0 {
+			// Match the captured thread identity before using stored credentials.
+			// Keep the stored handle alive while reading its authentication LUID.
+			tokenMu.Lock()
+			creds, storedToken := spawnCredentials, activeToken
+			var storedLUID uint64
+			var storedErr error
+			if creds.user != "" && storedToken != 0 {
+				storedLUID, storedErr = tokenAuthLUID(storedToken)
+				threadLUID, threadErr := tokenAuthLUID(token)
+				if storedErr == nil && threadErr == nil && storedLUID == threadLUID {
+					tokenMu.Unlock()
+					return errors.Join(fmt.Errorf("start plugin child: %w", startErr), &pluginNeedsLogonError{creds: creds})
+				}
+			}
+			tokenMu.Unlock()
+		}
 		return fmt.Errorf("start plugin child: %w", startErr)
 	}
 	return nil

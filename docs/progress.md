@@ -1,5 +1,14 @@
 # Progress Log
 
+## Plugin child identity and logon fallback
+
+- Attempt process creation with the captured primary token before falling back,
+  without predicting the outcome from a privilege check. Stored credentials are
+  used only when their authentication session matches the captured token.
+- Pass memory-hosted PowerShell fallback scripts through the child environment
+  to avoid the CreateProcessWithLogonW command-line length limit. Native Windows
+  validation remains necessary.
+
 ## 2026-12-01 — Apply Cloudflare settings on profile start
 
 - Refresh Cloudflare connector settings after saving; the next profile start

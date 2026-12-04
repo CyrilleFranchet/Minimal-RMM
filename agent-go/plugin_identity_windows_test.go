@@ -97,9 +97,7 @@ func TestPluginIdentityDuplicateFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rev2selfAction()
-	// Pin the privilege check so the code reaches the DuplicateTokenEx seam
-	// instead of short-circuiting through the logon fallback path.
-	commandTokenPrivilegeHeld = func() bool { return true }
+	commandTokenPrivilegeHeld = func() bool { t.Fatal("plugin launch queried privileges"); return false }
 	pluginPrimaryToken = func(syscall.Token) (syscall.Token, error) { return 0, syscall.ERROR_ACCESS_DENIED }
 	pluginStart = func(*exec.Cmd) error { t.Fatal("started despite duplication failure"); return nil }
 	if err := runPluginCommand(exec.Command("unused")); !errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
@@ -113,9 +111,7 @@ func TestPluginIdentityStartFailureRestoresActualToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rev2selfAction()
-	// Pin the privilege check so the code reaches the Start seam instead of
-	// short-circuiting through the logon fallback path.
-	commandTokenPrivilegeHeld = func() bool { return true }
+	commandTokenPrivilegeHeld = func() bool { t.Fatal("plugin launch queried privileges"); return false }
 	restored, starts := false, 0
 	pluginStart = func(cmd *exec.Cmd) error {
 		starts++
@@ -132,7 +128,7 @@ func TestPluginIdentityStartFailureRestoresActualToken(t *testing.T) {
 		restored = true
 		return restorePluginThreadToken(token)
 	}
-	if err := runPluginCommand(exec.Command("unused")); !errors.Is(err, syscall.Errno(1314)) || starts != 1 || !restored {
+	if err := runPluginCommand(exec.Command("unused")); !errors.Is(err, syscall.Errno(1314)) || !errors.Is(err, errPluginNeedsLogon) || starts != 1 || !restored {
 		t.Fatalf("err=%v starts=%d restored=%t", err, starts, restored)
 	}
 	thread, err := openPluginThreadToken()
@@ -181,10 +177,6 @@ func TestPluginIdentityNativeChild(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Pin the privilege check so the code reaches the Start seam; on machines
-	// without SeAssignPrimaryTokenPrivilege this test falls through to the
-	// t.Skip below (Errno 1314) rather than short-circuiting via logon fallback.
-	commandTokenPrivilegeHeld = func() bool { return true }
 	// This test intentionally ignores global activeToken: launch must consult
 	// the actual thread token rather than the operator-state variables.
 	tokenMu.Lock()

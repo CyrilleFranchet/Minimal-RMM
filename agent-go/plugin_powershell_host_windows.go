@@ -83,9 +83,8 @@ func loadPluginPEPowershellHostContext(ctx context.Context, client *http.Client,
 	if err := runPluginCommand(cmd); err != nil {
 		if errors.Is(err, errPluginNeedsLogon) {
 			creds, _ := logonCredsFromError(err)
-			args := []string{executable, "-NoLogo", "-NoProfile", "-NonInteractive",
-				"-EncodedCommand", winrmEncodedCommand(script)}
-			return runPluginWithLogonW(ctx, args, cmd.Stdin, &creds)
+			args := pluginLogonPowerShellArgs(executable)
+			return runPluginWithLogonW(ctx, args, cmd.Stdin, &creds, "RMM_PLUGIN_HOST_SCRIPT="+script)
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return "", fmt.Errorf("plugin timed out after %s", pluginRunTimeout)
@@ -139,9 +138,8 @@ func loadPluginPEPowershellLibraryHost(ctx context.Context, data []byte, exportN
 			if icaclsErr := exec.Command("icacls", path, "/grant", identity+":R").Run(); icaclsErr != nil {
 				return "", fmt.Errorf("grant plugin read access to %s: %w", identity, icaclsErr)
 			}
-			args := []string{executable, "-NoLogo", "-NoProfile", "-NonInteractive",
-				"-EncodedCommand", winrmEncodedCommand(script)}
-			return runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds)
+			args := pluginLogonPowerShellArgs(executable)
+			return runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds, "RMM_PLUGIN_HOST_SCRIPT="+script)
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return "", fmt.Errorf("plugin timed out after %s", pluginRunTimeout)
@@ -192,6 +190,12 @@ func createInheritableReadPipe() (readH, writeH syscall.Handle, err error) {
 	return readH, writeH, nil
 }
 
+// pluginLogonPowerShellArgs keeps the fallback command below the Windows
+// logon API's command-line limit; the script is supplied in the environment.
+func pluginLogonPowerShellArgs(executable string) []string {
+	return []string{executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$s=$env:RMM_PLUGIN_HOST_SCRIPT; Remove-Item Env:RMM_PLUGIN_HOST_SCRIPT; Invoke-Expression $s"}
+}
+
 // runPluginWithLogonW runs a plugin child under make_token credentials using
 // CreateProcessWithLogonW.  When *captured* carries a non-empty user the
 // credentials are used directly — this is the TOCTOU-safe path where the
@@ -204,7 +208,7 @@ func createInheritableReadPipe() (readH, writeH syscall.Handle, err error) {
 // The child uses LOGON_NETCREDENTIALS_ONLY (type-9 logon) to preserve the
 // original make_token semantics: the local identity is the agent's process
 // account, and the network identity is the alternate credentials.
-func runPluginWithLogonW(ctx context.Context, args []string, stdin io.Reader, captured *winrmCredentials) (string, error) {
+func runPluginWithLogonW(ctx context.Context, args []string, stdin io.Reader, captured *winrmCredentials, extraEnv ...string) (string, error) {
 	var creds winrmCredentials
 	if captured != nil && captured.user != "" {
 		creds = *captured
@@ -256,7 +260,18 @@ func runPluginWithLogonW(ctx context.Context, args []string, stdin io.Reader, ca
 		StdError:  stdoutWriteH,
 	}
 	var pi spawnasProcessInformation
-	envBlock := buildEnvBlock(os.Environ())
+	env := os.Environ()
+	if len(extraEnv) != 0 {
+		// Replace inherited entries so the child sees exactly the supplied script.
+		filtered := env[:0]
+		for _, entry := range env {
+			if !strings.HasPrefix(strings.ToUpper(entry), "RMM_PLUGIN_HOST_SCRIPT=") {
+				filtered = append(filtered, entry)
+			}
+		}
+		env = append(filtered, extraEnv...)
+	}
+	envBlock := buildEnvBlock(env)
 	flags := uint32(createUnicodeEnv | normalPriorityClassFlag)
 
 	r, _, callErr := procCreateProcessWithLogonW.Call(
