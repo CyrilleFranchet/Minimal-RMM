@@ -5640,3 +5640,10 @@ beacon_detector's inter-arrival distribution bimodal `[~70ms, ~5000ms]` instead 
   explicit `--token` remains available for local or administrator access.
 - Incomplete workspace configuration and rejected workspace credentials fail
   without an operator-token fallback. Added authentication precedence tests.
+
+## 2026-12-07 — WMI recovery diagnostics
+
+- Report profile load outcomes and the COM initialization HRESULT when a
+  recovery retry after ERROR_KEY_DELETED fails. Retry only ConnectServer before
+  process creation, and fail the worker closed if reinitialization or identity
+  cleanup fails. Windows cross-compilation does not validate lab behavior.

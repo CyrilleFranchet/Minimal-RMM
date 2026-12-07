@@ -456,6 +456,9 @@ func wmiThreadTokenPresent() (bool, error) {
 // hold other targets' waiters past their own deployment deadline (the
 // stalled chain itself still owns the worker until the OS call returns —
 // no user-mode code can preempt it, and the report says so).
+// wmiWorkerRecoveryFault is accessed only on the serialized COM worker.
+var wmiWorkerRecoveryFault error
+
 func wmiCreateProcess(host, command string, identity *winrmCredentials, ambient uintptr, wait time.Duration) error {
 	requests, err := wmiComWorker()
 	if err != nil {
@@ -466,7 +469,27 @@ func wmiCreateProcess(host, command string, identity *winrmCredentials, ambient 
 	}
 	done := make(chan error, 1)
 	requests <- func() {
-		done <- wmiCreateProcessChain(host, command, identity, ambient)
+		if wmiWorkerRecoveryFault != nil {
+			done <- fmt.Errorf("WMI worker unavailable after recovery failure: %w", wmiWorkerRecoveryFault)
+			return
+		}
+		err := wmiCreateProcessChain(host, command, identity, ambient)
+		if wmiIsKeyDeleted(err) {
+			// ConnectServer failed before process creation. Attempt the
+			// existing recovery once; the exact registry cause is unknown.
+			initialErr := err
+			diagnostic, initialized := wmiReinitCOMApartment(ambient)
+			if initialized {
+				err = wmiCreateProcessChain(host, command, identity, ambient)
+				if err != nil {
+					err = fmt.Errorf("%w; WMI recovery after initial error (%v): %s; retry failed", err, initialErr, diagnostic)
+				}
+			} else {
+				err = fmt.Errorf("%w; WMI recovery: %s; retry skipped because recovery could not safely continue", initialErr, diagnostic)
+				wmiWorkerRecoveryFault = err
+			}
+		}
+		done <- err
 	}
 	select {
 	case err := <-done:
@@ -474,6 +497,80 @@ func wmiCreateProcess(host, command string, identity *winrmCredentials, ambient 
 	case <-time.After(wait):
 		return fmt.Errorf("the WMI COM worker did not finish within %.0fs; a stalled operation on another target may still hold the worker", wait.Seconds())
 	}
+}
+
+// wmiIsKeyDeleted reports whether a wmiCreateProcessChain error carries the
+// ERROR_KEY_DELETED HRESULT (0x800703FA), the class-store tombstone that
+// triggers apartment reinitialization.
+type wmiConnectKeyDeleted struct{ host string }
+
+func (e *wmiConnectKeyDeleted) Error() string {
+	return fmt.Sprintf("WMI connect to %s: COM method 3 failed: 0x800703fa", e.host)
+}
+
+func wmiIsKeyDeleted(err error) bool {
+	var connectErr *wmiConnectKeyDeleted
+	return !errors.Is(err, errIdentityUnsafe) && errors.As(err, &connectErr)
+}
+
+// wmiReinitCOMApartment reloads profiles and reinitializes COM on the worker
+// thread. Other threads can keep the process-wide MTA alive, so this does not
+// guarantee that COM or registry handles are refreshed.
+func wmiReinitCOMApartment(ambient uintptr) (string, bool) {
+	procCoUninitialize.Call()
+	profileErr := wmiEnsureProfileLoaded()
+	ambientStatus := "not requested"
+	var ambientErr error
+	if ambient != 0 {
+		if ambientErr = wmiLoadAmbientProfile(ambient); ambientErr != nil {
+			ambientStatus = ambientErr.Error()
+		} else {
+			ambientStatus = "ok"
+		}
+	}
+	profileStatus := "ok (possibly cached within cooldown)"
+	if profileErr != nil {
+		profileStatus = profileErr.Error() + " (possibly cached within cooldown)"
+	}
+	hr, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded)
+	return fmt.Sprintf("process profile: %s; ambient profile: %s; CoInitializeEx: 0x%08x", profileStatus, ambientStatus, hr), (hr == 0 || hr == 1) && !errors.Is(ambientErr, errIdentityUnsafe)
+}
+
+// wmiLoadAmbientProfile loads the registry profile for the user identified
+// by the ambient (make_token) token.  The standard wmiEnsureProfileLoaded
+// loads the PROCESS user's profile; this loads the IMPERSONATED user's
+// profile, which matters when the HKCR merged view includes the
+// impersonated user's HKCU\SOFTWARE\Classes.
+func wmiLoadAmbientProfile(token uintptr) error {
+	// Temporarily impersonate to get the impersonated user's name.
+	if ok, _, err := procImpersonateLoggedOnUser.Call(token); ok == 0 {
+		return fmt.Errorf("impersonate for ambient profile load: %w", err)
+	}
+	var size uint32 = 256
+	nameBuf := make([]uint16, size)
+	ok, _, callErr := procGetUserNameW.Call(
+		uintptr(unsafe.Pointer(&nameBuf[0])),
+		uintptr(unsafe.Pointer(&size)))
+	reverted, _, revertErr := procRevertToSelf.Call()
+	if reverted == 0 {
+		return identityBoundaryFailure(fmt.Errorf("revert ambient profile identity: %w", revertErr))
+	}
+	if present, err := wmiThreadTokenPresent(); err != nil {
+		return identityBoundaryFailure(fmt.Errorf("verify ambient profile identity cleanup: %w", err))
+	} else if present {
+		return identityBoundaryFailure(errors.New("thread token remains after ambient profile identity cleanup"))
+	}
+	if ok == 0 {
+		return fmt.Errorf("GetUserNameW for ambient identity: %w", callErr)
+	}
+	pi := profileInfoW{LpUserName: &nameBuf[0]}
+	pi.DwSize = uint32(unsafe.Sizeof(pi))
+	r, _, callErr := procLoadUserProfileW.Call(token, uintptr(unsafe.Pointer(&pi)))
+	if r == 0 {
+		return fmt.Errorf("LoadUserProfileW for ambient identity: %w", callErr)
+	}
+	// Deliberately leaked — same as the process-user profile load.
+	return nil
 }
 
 // wmiCleanupTokenPresent is the deferred post-revert verification seam:
@@ -705,39 +802,15 @@ func wmiCreateProcessChain(host, command string, identity *winrmCredentials, amb
 			useExplicitBlanket = true
 		}
 	}
-	// ConnectServer with profile-reload-first retry for ERROR_KEY_DELETED:
-	// the DCOM proxy activation inside ConnectServer can hit the same
-	// class-store tombstone that affects CoCreateInstance.  Unlike the
-	// locator (which we can bypass with DllGetClassObject), the proxy
-	// infrastructure is internal to COM — there is no equivalent escape
-	// hatch.  The tombstone does NOT clear on its own within a few seconds;
-	// it needs an active profile reload (LoadUserProfileW) to remount the
-	// registry hive.  Strategy: on the first 0x800703FA, reload the profile
-	// immediately, then retry.  If that still fails, back off on the bounded
-	// schedule (250ms / 1s / 3s) to give the hive time to settle.
+	// ConnectServer (IWbemLocator method 3). ERROR_KEY_DELETED here is safe
+	// to retry because Win32_Process.Create has not yet been invoked.
 	connectHR := comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
 		authority, 0,
 		uintptr(unsafe.Pointer(&services)))
-	if connectHR == hrErrorKeyDeleted {
-		// Immediate profile reload — the tombstone needs active clearing.
-		_ = wmiEnsureProfileLoaded()
-		connectHR = comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
-			authority, 0,
-			uintptr(unsafe.Pointer(&services)))
-		// If the profile reload didn't fix it, back off and retry: the
-		// hive remount may need a moment to propagate through HKCR.
-		for attempt := 0; connectHR == hrErrorKeyDeleted; attempt++ {
-			delay, retry := cocreateRetryDelay(connectHR, attempt)
-			if !retry {
-				break
-			}
-			wmiCocreateRetrySleep(delay)
-			connectHR = comCallHR(locator, 3, namespace, identityUser, identityPassword, 0, 0,
-				authority, 0,
-				uintptr(unsafe.Pointer(&services)))
-		}
-	}
 	if connectHR != 0 {
+		if connectHR == hrErrorKeyDeleted {
+			return &wmiConnectKeyDeleted{host: host}
+		}
 		return fmt.Errorf("WMI connect to %s: COM method 3 failed: 0x%08x", host, connectHR)
 	}
 	defer comRelease(services)

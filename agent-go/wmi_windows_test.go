@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -11,6 +12,18 @@ import (
 	"time"
 	"unsafe"
 )
+
+func TestWMIRecoveryOnlyRetriesSafeConnectFailure(t *testing.T) {
+	connect := &wmiConnectKeyDeleted{host: "10.0.0.1"}
+	if !wmiIsKeyDeleted(connect) || !wmiIsKeyDeleted(fmt.Errorf("wrapped: %w", connect)) {
+		t.Fatal("connect failure should trigger recovery")
+	}
+	for _, err := range []error{nil, errors.New("WMI Win32_Process.Create: 0x800703fa"), errors.Join(connect, errIdentityUnsafe)} {
+		if wmiIsKeyDeleted(err) {
+			t.Fatalf("unsafe or unrelated error must not trigger recovery: %v", err)
+		}
+	}
+}
 
 // TestWMIAuthentication checks the native BSTR length and the shared SPN
 // without connecting to a remote host or creating a process.

@@ -161,3 +161,17 @@ not an instruction to replace the current implementation.
 - Diagnostics and test limits: [Go agent](go-agent.md#lateral-movement-__lateral__).
 - Microsoft: [Processes, threads, and apartments](https://learn.microsoft.com/en-us/windows/win32/com/processes--threads--and-apartments).
 - Microsoft: [CoIncrementMTAUsage](https://learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-coincrementmtausage).
+
+## ERROR_KEY_DELETED recovery diagnostics
+
+If recovery from `0x800703fa` fails, the operator receives the initial error,
+process and ambient profile load results, the `CoInitializeEx` HRESULT, and
+the retry error. The process profile result may be cached by the 10-second
+cooldown. A successful profile load does not prove that stale handles were
+replaced. Recovery retries only the ConnectServer failure, before remote
+process creation. A failed COM initialization or unsafe impersonation cleanup
+skips the retry and disables the worker for subsequent requests. These
+diagnostics do not identify the registry key responsible. An ambient profile
+lookup identifies the local token user, not necessarily its network identity.
+A successful retry does not produce a failure response. The worker's COM
+reinitialization does not guarantee that the process-wide MTA is torn down.
