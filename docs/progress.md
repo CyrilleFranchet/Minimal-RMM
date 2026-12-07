@@ -1,5 +1,27 @@
 # Progress Log
 
+## 2026-12-07 — Pin loader-host profile lifetime for onward WMI
+
+- Process Monitor evidence from an independent WinRM-hosted in-memory agent
+  showed its PowerShell process repeatedly querying
+  `HKU\<sid>_Classes` with `HIVE UNLOADED` while ProfSvc reopened the live
+  hive for new callers. That explains why the first post-reboot agent stayed
+  poisoned while a later agent worked: the first process kept a stale
+  per-user classes handle after the shell-owned profile lifetime ended.
+- Added `L.PinCurrentUserProfile` to the in-memory C# loader. Both WinRM and
+  WMI receiver scripts call it immediately after `Add-Type`, before mapping
+  and starting the Go agent thread. It loads the process token's profile with
+  `LoadUserProfileW` and retains the returned profile handle for the
+  PowerShell host lifetime, so independent receivers own the profile state
+  that later COM/WMI work needs.
+- Kept the pin best-effort and retained the Go WMI worker's existing
+  `LoadUserProfileW` recovery path for old receivers, alternate identities,
+  and diagnostic coverage.
+- Validation: `go test ./...` passed in `agent-go`; the generated PowerShell
+  parser/runtime fixtures passed with `pwsh`; `GOOS=windows GOARCH=amd64 go
+  test -c` passed. Native Windows lab replay remains required to confirm the
+  ProfSvc race is gone on the original reproducer.
+
 ## Plugin child identity and logon fallback
 
 - Attempt process creation with the captured primary token before falling back,

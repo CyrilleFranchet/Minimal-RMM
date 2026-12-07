@@ -87,21 +87,24 @@ as enforcing an end-to-end deployment deadline.
 ## Local activation failure (HRESULT 0x800703FA, ERROR_KEY_DELETED)
 
 Field deployments from an in-memory agent (a Go binary hosted by Windows
-PowerShell through the loader chain, deployed over WinRM) observed
-`CoCreateInstance(CLSID_WbemLocator)` failing with `0x800703FA`, before any
-connection to the destination host. That HRESULT is
+PowerShell through the loader chain, deployed over WinRM) observed local WMI
+client setup failing with `0x800703FA`, before any connection to the
+destination host. Earlier probes surfaced the failure from
+`CoCreateInstance(CLSID_WbemLocator)`; a later independent receiver trace
+surfaced it from `IWbemLocator::ConnectServer` while still showing no target
+traffic. That HRESULT is
 `HRESULT_FROM_WIN32(ERROR_KEY_DELETED)`: Win32 error 1018, an operation hit a
 registry key marked for deletion during the local class resolution. It is not
 a COM initialization failure and not an authentication failure — the in-process
 activation never leaves the host, and the destination machine is not a factor.
 
-One candidate mechanism — a hypothesis, not a confirmed cause: the per-user
-half of the merged classes view tracks the calling token's profile, and a
-process that keeps a user token without owning the profile lifetime — exactly
-a WinRM-hosted, in-memory deployment — can observe a profile hive unloading
-mid-process, leaving class-store keys in the delete-pending state. Two
-properties of that state matter and are documented Windows behavior, not
-assumptions:
+One candidate mechanism — a hypothesis, not a confirmed cause for every
+`0x800703FA` report: the per-user half of the merged classes view tracks the
+calling token's profile, and a process that keeps a user token without owning
+the profile lifetime — exactly a WinRM-hosted, in-memory deployment — can
+observe a profile hive unloading mid-process, leaving class-store keys in the
+delete-pending state. Two properties of that state matter and are documented
+Windows behavior, not assumptions:
 
 - A deleted key is not removed until the last handle to it closes
   (`RegDeleteKey`), so the tombstone can outlive any bounded retry schedule:
@@ -112,7 +115,21 @@ assumptions:
   stale view all produce the same code. Only registry-level evidence
   separates them.
 
-The production response is a bounded, local-only retry:
+A later Process Monitor capture of an independent WinRM receiver established
+that mechanism for one concrete failure: the mapped agent's PowerShell host
+kept querying `HKU\<sid>_Classes` and received `HIVE UNLOADED`, while ProfSvc
+successfully reopened the same hive for new callers. The failed process kept a
+stale handle to the old hive instance. The secondary receiver now calls
+`L.PinCurrentUserProfile` immediately after compiling the loader and before it
+starts the mapped agent thread. That function calls `LoadUserProfileW` for the
+process token and deliberately keeps the returned profile handle open for the
+PowerShell host's lifetime. Both WinRM and WMI loader receivers use it, so a
+memory-hosted agent owns the profile lifetime that its later COM work depends
+on. The call is best-effort; the Go WMI worker still keeps its existing
+profile-load recovery and diagnostics for older receivers, alternate
+identities, and environments where User Profile Service refuses the pin.
+
+The production response also keeps a bounded, local-only retry:
 
 - `cocreateRetryDelay` (`agent-go/wmi_retry.go`) is the retry policy: exactly
   `0x800703FA` follows the `wmiCocreateRetryDelays` schedule

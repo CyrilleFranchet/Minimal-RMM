@@ -70,6 +70,7 @@ $h=[Security.Cryptography.SHA256]::Create()
 try{$a=[BitConverter]::ToString($h.ComputeHash($l)).Replace('-','').ToLowerInvariant()}finally{$h.Dispose()}
 if($a -ne %s){throw 'loader SHA256 mismatch'}
 Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString($l))
+[L]::PinCurrentUserProfile()
 [L]::Setup(%s,%s)
 $b=[L]::ReceiveDuplex($p,%d,%s)
 $e=[L]::Map($b)

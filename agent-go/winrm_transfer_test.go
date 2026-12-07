@@ -238,6 +238,7 @@ func TestWinRMStage1ScriptComposition(t *testing.T) {
 		"$l=New-Object byte[] 1234",
 		"if($a -ne '" + strings.Repeat("ab", 32) + "')",
 		"Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString($l))",
+		"[L]::PinCurrentUserProfile()",
 		"[L]::Setup('srv-target-1','alice.workspace')",
 		"$b=[L]::Receive($s,5678,'" + strings.Repeat("cd", 32) + "')",
 		"[L]::Map($b)",
@@ -251,6 +252,12 @@ func TestWinRMStage1ScriptComposition(t *testing.T) {
 	}
 	if index := strings.Index(script, "[Console]::Out.Write('"+winrmLoaderReadyMarker+"')"); index > strings.Index(script, "[L]::Run($e)") || index < strings.Index(script, "[L]::Map($b)") {
 		t.Fatal("loader readiness must be printed after mapping and before the agent thread blocks")
+	}
+	if index := strings.Index(script, "[L]::PinCurrentUserProfile()"); index > strings.Index(script, "[L]::Setup(") || index < strings.Index(script, "Add-Type -TypeDefinition") {
+		t.Fatal("the receiver must pin the current profile immediately after compiling the loader")
+	}
+	if strings.Index(script, "[L]::PinCurrentUserProfile()") > strings.Index(script, "[Console]::Out.Write('"+winrmLoaderReadyMarker+"')") {
+		t.Fatal("the receiver must pin the current profile before it can report readiness")
 	}
 	cleared := ""
 	if script := winrmStage1Script("srv-target-1", &cleared, transfer); !strings.Contains(script, "[L]::Setup('srv-target-1','')") {

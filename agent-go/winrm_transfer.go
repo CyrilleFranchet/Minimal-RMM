@@ -144,17 +144,26 @@ const winrmStage1CSharp = `
 using System;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Text;
 public static class L{
 [DllImport("kernel32")]static extern IntPtr VirtualAlloc(IntPtr z,uint s,uint t,uint p);
 [DllImport("kernel32")]static extern IntPtr CreateThread(IntPtr a,IntPtr s,IntPtr e,IntPtr p,uint f,out uint i);
 [DllImport("kernel32")]static extern uint ResumeThread(IntPtr h);
 [DllImport("kernel32")]static extern uint WaitForSingleObject(IntPtr h,uint m);
+[DllImport("kernel32")]static extern IntPtr GetCurrentProcess();
+[DllImport("kernel32")]static extern bool CloseHandle(IntPtr h);
 [DllImport("kernel32")]static extern IntPtr LoadLibraryA(string n);
 [DllImport("kernel32")]static extern IntPtr GetProcAddress(IntPtr m,string n);
 [DllImport("kernel32")]static extern IntPtr GetProcAddress(IntPtr m,IntPtr n);
+[DllImport("advapi32",SetLastError=true)]static extern bool OpenProcessToken(IntPtr p,uint a,out IntPtr t);
+[DllImport("advapi32",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]static extern bool GetUserNameW(StringBuilder n,ref int s);
+[DllImport("userenv",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]static extern bool LoadUserProfileW(IntPtr t,ref P p);
 [DllImport("ntdll")]static extern int NtQueryInformationThread(IntPtr h,int c,ref T i,int l,out int r);
 struct T{public IntPtr a,b,c,d,e,f;}
+[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
+struct P{public int s,f;[MarshalAs(UnmanagedType.LPWStr)]public string u,p,d,v,l;public IntPtr h;}
 static bool tlsReady;static uint tlsIndex;static IntPtr tlsData;
+static IntPtr profile;
 static ushort W(byte[]b,int o){return (ushort)(b[o]|b[o+1]<<8);}
 static uint U(byte[]b,int o){return (uint)(b[o]|b[o+1]<<8|b[o+2]<<16|b[o+3]<<24);}
 static ulong K(byte[]b,int o){ulong v=0;for(int i=7;i>=0;i--)v=v<<8|b[o+i];return v;}
@@ -171,6 +180,18 @@ public static void Setup(string session,string workspace){
 Environment.SetEnvironmentVariable("RMM_SESSION_ID",session);
 Environment.SetEnvironmentVariable("RMM_IN_MEMORY","1");
 if(workspace!=null)Environment.SetEnvironmentVariable("RMM_AGENT_WORKSPACE_ID",workspace);}
+// Keep the process user's hive mounted while the mapped agent runs. WinRM
+// and WMI-created PowerShell hosts do not own that lifetime themselves.
+public static void PinCurrentUserProfile(){
+if(profile!=IntPtr.Zero)return;
+IntPtr t=IntPtr.Zero;
+try{
+if(!OpenProcessToken(GetCurrentProcess(),0x000E,out t))return;
+int n=256;StringBuilder b=new StringBuilder(n);
+if(!GetUserNameW(b,ref n))return;
+P p=new P();p.s=Marshal.SizeOf(typeof(P));p.u=b.ToString();
+if(LoadUserProfileW(t,ref p))profile=p.h;
+}catch{}finally{if(t!=IntPtr.Zero)CloseHandle(t);}}
 public static byte[] Receive(System.IO.Stream s,long size,string digest){
 byte[] b=ReadExact(s,size);
 if(s.ReadByte()!=-1)throw new Exception("agent input exceeds expected length");
@@ -296,6 +317,7 @@ $h=[Security.Cryptography.SHA256]::Create()
 try{$a=[BitConverter]::ToString($h.ComputeHash($l)).Replace('-','').ToLowerInvariant()}finally{$h.Dispose()}
 if($a -ne %s){throw 'loader SHA256 mismatch'}
 Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString($l))
+[L]::PinCurrentUserProfile()
 [L]::Setup(%s,%s)
 $b=[L]::Receive($s,%d,%s)
 $e=[L]::Map($b)

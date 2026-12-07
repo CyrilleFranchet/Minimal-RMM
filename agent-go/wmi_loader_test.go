@@ -44,6 +44,9 @@ func TestWmiLoaderScriptComposition(t *testing.T) {
 	if !strings.Contains(script, "Add-Type -TypeDefinition") {
 		t.Fatal("the script must compile the loader with Add-Type")
 	}
+	if !strings.Contains(script, "[L]::PinCurrentUserProfile()") {
+		t.Fatal("the script must keep the current user profile loaded before the agent starts")
+	}
 	if !strings.Contains(script, "[L]::ReceiveDuplex(") {
 		t.Fatal("the script must receive the agent half over the duplex pipe")
 	}
@@ -61,6 +64,12 @@ func TestWmiLoaderScriptComposition(t *testing.T) {
 	}
 	if len(strings.Split(script, "\n")) > 60 {
 		t.Fatalf("the bootstrap must stay small, got %d lines", len(strings.Split(script, "\n")))
+	}
+	if index := strings.Index(script, "[L]::PinCurrentUserProfile()"); index > strings.Index(script, "[L]::Setup(") || index < strings.Index(script, "Add-Type -TypeDefinition") {
+		t.Fatal("the receiver must pin the current profile immediately after compiling the loader")
+	}
+	if strings.Index(script, "[L]::PinCurrentUserProfile()") > strings.Index(script, "$p.Write($m,0,$m.Length)") {
+		t.Fatal("the receiver must pin the current profile before it can report readiness")
 	}
 }
 
