@@ -265,7 +265,7 @@ Unknown slash commands never reach the remote shell.
 | `POST …/exfil` | `queue_exfil` | Same as shell `exfil` / CLI |
 | `GET /rclone/config` | `get_rclone_config` | |
 | `POST …/screenshot` | `queue_screenshot` | Same as shell `/screenshot` |
-| `GET/POST/DELETE /embeddings/profiles/*`, `/embeddings/results/*`, `POST /embeddings/run` | `embedding_profiles`, `embedding_results`, `run_embeddings` | [Saved profiles/results](document-embeddings.md); workspace operations use the local service |
+| `GET/POST/DELETE /embeddings/profiles/*`, `/embeddings/results/*`, `GET /embeddings/runs/*`, `POST /embeddings/run` | `embedding_profiles`, `embedding_results`, `embedding_runs`, `run_embeddings` | [Saved profiles/results](document-embeddings.md); workspace operations use the local service and run continuation is automatic |
 | `GET /plugins`, `POST …/pe` | `list_plugins`, `queue_pe_load` | Isolated child-process PE plugin execution on the Go agent (`__PE_LOAD__` or plugin-owned `__PLUGIN_COMMAND__`) |
 | `GET /plugin-releases`, `POST /plugin-releases/install` | `list_plugin_release`, `install_plugin_release` | [Browse and install compiled GitHub releases](plugin-releases-operator.md) in the active server/workspace |
 | `GET /plugin-sources`, `POST/DELETE /plugin-sources/{id}` | `list_plugin_sources`, `save_plugin_source`, `remove_plugin_source` | Persist repository/branch configurations and service-side credential references |

@@ -54,6 +54,7 @@ from rmm_tools import (
     make_client,
     tool_settings,
     tool_embedding_profiles,
+    tool_embedding_runs,
     tool_embedding_results,
     tool_run_embeddings,
     tool_delete_history,
@@ -175,11 +176,17 @@ def embedding_profiles(action: str = "list", name: str = "", config: dict | None
 def run_embeddings(session_ref: str, profile: str, documents: list[str],
                    limits: dict | None = None, continuation_token: str = "",
                    omit_vectors: bool = True) -> str:
-    """Classify explicit files/directories with a saved profile. Requires document-embeddings-autonomous.dll; missing DLL is a deployment blocker, not permission to substitute document-embeddings.dll or queue_pe_load command=Run. Inspect profile copy options and matching session events; queued is not completed. Optional limits override defaults within hard ceilings; continuation_token resumes a previous incomplete batch; omit_vectors returns classifications without vectors."""
+    """Classify explicit files/directories with a saved profile. Requires document-embeddings-autonomous.dll; missing DLL is a deployment blocker, not permission to substitute document-embeddings.dll or queue_pe_load command=Run. Inspect profile copy options first. The server automatically queues continuation batches and returns a run_id; queued is not completed. Use embedding_runs or matching session events for completion. Optional limits override defaults within hard ceilings; continuation_token is only for recovery from an older manual run; omit_vectors returns classifications without vectors."""
     return tool_run_embeddings(_client(), session_ref, profile, documents,
                                 limits=limits or None,
                                 continuation_token=continuation_token or None,
                                 omit_vectors=omit_vectors)
+
+
+@mcp.tool()
+def embedding_runs(action: str = "list", run_id: str = "") -> str:
+    """List or read automatic embedding run state. Succeeded runs consumed all continuation batches; interrupted runs were not replayed after storage-owner restart. event_ids identify retained output events."""
+    return tool_embedding_runs(_client(), action, run_id)
 
 
 @mcp.tool()

@@ -65,7 +65,7 @@ from rmm_tun import TunError, TunManager, normalize_tun_config
 from rmm_workspace import WorkspaceEventBroker, WorkspaceRegistry, valid_workspace_id
 from rmm_asset_store import AssetError, AssetStore, decode_asset_content
 from rmm_profile import ProfileError, ProfileManager, profile_directory
-from rmm_embeddings import EmbeddingStore, embedding_api
+from rmm_embeddings import EmbeddingStore, embedding_api, plugin_command
 from rmm_bloodhound import bloodhound_api
 from rmm_bloodhound_broker import BloodHoundBroker
 from rmm_ui_state import UiStateError, UiStateStore
@@ -1552,6 +1552,31 @@ class RMMServer:
                 self._embedding_store = EmbeddingStore(os.path.join(LOG_DIR, "embeddings.db"))
             return self._embedding_store
 
+    def queue_embedding_request(self, session_ref, request):
+        """Queue one validated embedding request through the existing PE transport."""
+        session = self.resolve_session(session_ref)
+        if session is None:
+            return 404, {"error": "session_not_found"}
+        if getattr(session, "agent_type", "") != "go" or "pe" not in getattr(session, "capabilities", []):
+            return 409, {"error": "requires_go_agent_with_pe_support"}
+        if not plugin_path_for_session(request["plugin"], session.id, self):
+            return 409, {"error": "embedding_plugin_not_installed"}
+        command = plugin_command(request)
+        if not self.set_command(session.id, command, "oneshot"):
+            return 409, {"error": "queue_failed"}
+        self.record_operator_action(session, command, "embeddings")
+        return 200, {"ok": True, "session_id": session.id, "queued": command}
+
+    def advance_embedding_run(self, session, event):
+        """Queue a plugin continuation after a matching server-owned output event."""
+        if self.storage_mode != "server":
+            return None
+        try:
+            return self.embedding_store().advance_run(session.id, event, self.queue_embedding_request)
+        except Exception:
+            self.log("Automatic embedding continuation failed; inspect the run status.", "WARNING")
+            return None
+
     def ui_state(self) -> UiStateStore:
         """Return the lazily opened SQLite store for server-mode UI state."""
         with self._embedding_store_lock:
@@ -2866,6 +2891,7 @@ class RMMServer:
                     and (not command or command == getattr(session, "wait_command", None))):
                 session.wait_result = ev
                 session.wait_event.set()
+        return ev
 
     def _publish_workspace_chunk(self, session, payload: dict) -> None:
         """Publish a non-transcript artifact chunk to the local workspace."""
@@ -4654,7 +4680,7 @@ class RMMServer:
                 level,
             )
 
-        self._record_event(
+        recorded_event = self._record_event(
             session,
             cmd_type,
             event_body,
@@ -4662,6 +4688,8 @@ class RMMServer:
             artifact=artifact,
             workspace_payload=workspace_payload,
         )
+        if recorded_event is not None:
+            self.advance_embedding_run(session, recorded_event)
 
         with self.tty_lock:
             for kind, *rest in tty_lines:
@@ -5160,6 +5188,9 @@ class RMMHandler(BaseHTTPRequestHandler):
 
         def queue(ref, request):
             """Queue a validated profile through the existing plugin transport."""
+            queue_request = getattr(srv, "queue_embedding_request", None)
+            if callable(queue_request):
+                return queue_request(ref, request)
             session = _resolve_api_session(self, ref)
             if session is None:
                 return 404, {"error": "session_not_found"}
@@ -5167,7 +5198,7 @@ class RMMHandler(BaseHTTPRequestHandler):
                 return 409, {"error": "requires_go_agent_with_pe_support"}
             if not plugin_path_for_session(request["plugin"], session.id, srv):
                 return 409, {"error": "embedding_plugin_not_installed"}
-            command = f"__PE_LOAD__ {request['plugin']} Run {request['input']}"
+            command = plugin_command(request)
             if not srv.set_command(session.id, command, "oneshot"):
                 return 409, {"error": "queue_failed"}
             srv.record_operator_action(session, command, "embeddings")
@@ -5178,7 +5209,10 @@ class RMMHandler(BaseHTTPRequestHandler):
             sid, events = srv.get_history_events(ref, since_id=event_id - 1, limit=0)
             return sid, next((e for e in events or [] if e.get("id") == event_id), None)
 
-        status, payload = embedding_api(srv.embedding_store(), method, parts, body, queue, event)
+        status, payload = embedding_api(
+            srv.embedding_store(), method, parts, body, queue, event,
+            resolve=lambda ref: getattr(_resolve_api_session(self, ref), "id", None),
+        )
         self._json(status, payload)
         return True
 

@@ -209,6 +209,13 @@ clang -shared -o hello.dll plugin.c
 | Blocking | One-shot plugins can occupy the command cycle for up to ten minutes; the persistent pivot runs in a separate child and does not block beacon polling |
 | .NET | Managed assemblies are out of scope; build AOT native binaries instead |
 
+Every one-shot child launch path reports an expired parent deadline as
+`plugin timed out after 10m0s`, including the CreateProcessWithLogonW fallback
+used after a make-token identity cannot launch through CreateProcessAsUser.
+This keeps operator results consistent instead of leaking Go's raw
+`context deadline exceeded` error from only that fallback path.
+`pluginRunError` owns this normalization for both child hosts.
+
 Test plugins in the lab before queuing them against live sessions.
 
 ### Windows loader validation

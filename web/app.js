@@ -3342,7 +3342,7 @@ async function dispatchShellMetaCommand(cmd, target = captureShellTarget()) {
       return true;
     }
     echoCommand({
-      block: true, kind: "pe", meta: "(embeddings queued — waiting for next beacon)",
+      block: true, kind: "pe", meta: "(automatic embeddings run queued — waiting for next beacon)",
       matchKeys: [cmd],
     });
     try {

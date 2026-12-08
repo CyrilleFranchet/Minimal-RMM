@@ -523,7 +523,7 @@ class RmmApiClient:
 
     def run_embeddings(self, session_ref, profile, documents, limits=None,
                         continuation_token=None, omit_vectors=False):
-        """Queue explicit file or directory paths using a saved profile."""
+        """Start an automatic embedding run for explicit file or directory paths."""
         body = {"session_ref": session_ref, "profile": profile, "documents": documents}
         if limits:
             body["limits"] = limits
@@ -532,6 +532,17 @@ class RmmApiClient:
         if omit_vectors:
             body["omit_vectors"] = True
         return self.request("POST", "/api/v1/embeddings/run", body)
+
+    def embedding_runs(self, action="list", run_id=""):
+        """List or read automatic embedding run state."""
+        if action not in {"list", "get"}:
+            raise ValueError("invalid run action")
+        path = "/api/v1/embeddings/runs"
+        if action == "get":
+            if not run_id:
+                raise ValueError("run id required")
+            path += "/" + urllib.parse.quote(run_id, safe="")
+        return self.request("GET", path)
 
     def embedding_results(self, action="list", name="", session_ref="", event_id=0):
         """List, read, save, or delete a selected embedding result collection."""
@@ -3172,6 +3183,8 @@ def cmd_embeddings(client, state, args):
             except (OSError, ValueError, AttributeError) as exc:
                 die(f"Cannot read profile: {exc}")
         code, data = client.embedding_profiles(action, getattr(args, "name", ""), config)
+    elif args.embedding_group == "runs":
+        code, data = client.embedding_runs(action, getattr(args, "run_id", ""))
     else:
         code, data = client.embedding_results(action, getattr(args, "name", ""),
             require_session(state, args.session) if action == "save" else "", getattr(args, "event", 0))
@@ -3596,18 +3609,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     embeddings = sub.add_parser("embeddings", help="Saved document embedding profiles and results")
     groups = embeddings.add_subparsers(dest="embedding_group", required=True)
-    run = groups.add_parser("run", parents=[shared], help="Queue a document batch with a saved profile")
+    run = groups.add_parser("run", parents=[shared], help="Start an automatic document embedding run with a saved profile")
     run.add_argument("profile")
     run.add_argument("--session", "-s")
     run.add_argument("--document", action="append", required=True, help="Windows file or directory path, including UNC; repeat for each path")
     run.add_argument("--max-file-bytes", type=int, dest="max_file_bytes", help="Maximum source-file size in bytes (default 20 MiB, ceiling 64 MiB)")
     run.add_argument("--max-docx-xml-bytes", type=int, dest="max_docx_xml_bytes", help="Maximum uncompressed DOCX XML in bytes (default 8 MiB, ceiling 32 MiB)")
-    run.add_argument("--max-tokens-per-document", type=int, dest="max_tokens_per_document", help="Maximum tokens per document (default 65536, ceiling 262144)")
+    run.add_argument("--max-tokens-per-document", type=int, dest="max_tokens_per_document", help="Optional maximum tokens per document (default 0 disables, ceiling 262144)")
     run.add_argument("--max-documents", type=int, dest="max_documents", help="Maximum documents per batch (default 32, ceiling 256)")
     run.add_argument("--max-depth", type=int, dest="max_depth", help="Maximum directory recursion depth (default 8, ceiling 16)")
     run.add_argument("--continuation-token", dest="continuation_token", help="Resume from a previous incomplete batch")
     run.add_argument("--omit-vectors", action="store_true", dest="omit_vectors", help="Return classifications without embedding vectors")
     run.set_defaults(func=cmd_embeddings, embedding_action="run")
+    runs = groups.add_parser("runs").add_subparsers(dest="embedding_action", required=True)
+    for action in ("list", "get"):
+        command = runs.add_parser(action, parents=[shared])
+        command.set_defaults(func=cmd_embeddings)
+        if action == "get":
+            command.add_argument("run_id")
     for group in ("profiles", "results"):
         commands = groups.add_parser(group).add_subparsers(dest="embedding_action", required=True)
         for action in (("list", "get", "save", "delete", "defaults") if group == "profiles" else ("list", "get", "save", "delete")):

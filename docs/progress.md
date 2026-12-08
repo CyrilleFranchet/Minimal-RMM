@@ -1,5 +1,33 @@
 # Progress Log
 
+## 2026-12-08 — Return embedding continuations before plugin deadlines
+
+- The autonomous embeddings DLL now keeps a nine-minute internal work budget
+  inside the Go agent's ten-minute one-shot plugin deadline. It checks
+  cancellation between embedding chunks, returns completed rows with a
+  continuation token when a batch runs long, and turns a single document that
+  consumes the whole budget into an isolated row error instead of losing the
+  entire plugin result.
+- Normalized one-shot plugin deadline errors across the normal child and
+  CreateProcessWithLogonW fallback paths, so make-token sessions no longer
+  leak the raw `context deadline exceeded` string.
+- Added owner-local automatic embedding runs in the shared Python API. WebUI,
+  CLI, and MCP now start one run ID; the server/workspace storage owner watches
+  matching output events and queues continuation batches itself until the DLL
+  stops returning `has_more`. `embedding_runs` exposes status and batch event
+  IDs without duplicating vectors into another aggregate payload.
+- Reopening an embedding store now marks unfinished automatic runs
+  `interrupted` instead of leaving stale `queued`/`running` rows that block all
+  later work. The owner does not replay an uncertain last batch after restart;
+  operators inspect retained events before starting replacement work.
+- Validation: plugin `go test ./...` passed with a writable temporary Go cache;
+  agent `go test -run '^TestPluginRunErrorNormalizesContextFailures$' ./...`
+  passed; Windows amd64 agent test compilation passed; focused embeddings API,
+  projection, workspace-store, shell/UI, and parity regressions passed. The
+  full host agent and HTTP-backed workspace test suites still need an
+  environment that permits localhost `httptest`/`ThreadingHTTPServer`
+  listeners.
+
 ## 2026-12-07 — Pin loader-host profile lifetime for onward WMI
 
 - Process Monitor evidence from an independent WinRM-hosted in-memory agent

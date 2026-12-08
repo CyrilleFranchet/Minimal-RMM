@@ -318,7 +318,7 @@ class WorkspaceStore:
                 self._progress[key] = (time.monotonic(), dict(event))
                 while len(self._progress) > 256:
                     self._progress.pop(next(iter(self._progress)))
-            return
+            return None
         payload = event.get('workspace_payload')
         data = payload.get('data') if isinstance(payload, dict) and payload.get('kind') == 'file_upload' else None
         # Intermediate chunks have no transcript ID; their stream cursor identifies replays.
@@ -334,7 +334,7 @@ class WorkspaceStore:
             raise ValueError('Invalid workspace event envelope')
         with self._lock:
             if self._db.execute('SELECT 1 FROM event_receipts WHERE epoch=? AND cursor=?', (epoch, cursor)).fetchone():
-                return
+                return None
             last_id = self._db.execute('SELECT COALESCE(MAX(event_id),0) FROM events WHERE session_id=?',
                                        (session_id,)).fetchone()[0]
             local = dict(event, id=last_id + 1, source_event_id=event.get('id'), source_epoch=epoch, source_cursor=cursor)
@@ -350,6 +350,7 @@ class WorkspaceStore:
             if isinstance(data, dict) and 'offset' in data and data.get('eof'):
                 # Keep complete staging bytes until the replay receipt is durable.
                 self._upload_staging_path(session_id, data).unlink(missing_ok=True)
+            return local
 
     def get_progress(self, session_ref):
         """Read recent live transfer progress without changing transcript cursors."""
@@ -1280,7 +1281,9 @@ class WorkspaceService:
                 except (KeyError, TypeError, ValueError):
                     continue
                 if session_id and isinstance(event, dict):
-                    self.store.apply_stream_event(session_id, event, incoming_epoch, event_cursor)
+                    local_event = self.store.apply_stream_event(session_id, event, incoming_epoch, event_cursor)
+                    if local_event is not None:
+                        self._advance_embedding_run(session_id, local_event)
                 cursor = max(cursor, event_cursor)
             self.store.set_event_checkpoint(incoming_epoch, cursor)
 
@@ -1546,26 +1549,37 @@ class WorkspaceService:
         """Resolve a local session row for API and pivot handlers."""
         return self.store.resolve_session(ref, active_only=True)
 
+    def _queue_embedding_request(self, ref, request):
+        """Forward one validated embedding request to the central broker."""
+        session = self._local_session(ref)
+        if not session:
+            return 404, {"error": "session_not_found"}
+        if session.get("agent_type") != "go" or "pe" not in session.get("capabilities", []):
+            return 409, {"error": "requires_go_agent_with_pe_support"}
+        status, catalog, _ = self._proxy("GET", "/api/v1/plugins")
+        if status != 200:
+            return status, {"error": "embedding_plugin_catalog_unavailable"}
+        plugins = catalog.get("plugins") if isinstance(catalog, dict) else None
+        if not isinstance(plugins, list):
+            return 502, {"error": "embedding_plugin_catalog_unavailable"}
+        if not any(isinstance(row, dict) and row.get("name") == request["plugin"] for row in plugins):
+            return 409, {"error": "embedding_plugin_unavailable", "required_plugin": request["plugin"],
+                         "message": "Install the current autonomous embeddings DLL in this workspace. Do not substitute another DLL or use the plugin command envelope."}
+        status, payload, _ = self._proxy("POST", f"/api/v1/sessions/{session['id']}/pe", request)
+        return status, payload
+
+    def _advance_embedding_run(self, session_id, event):
+        """Queue a plugin continuation after a matching workspace output event."""
+        try:
+            self.store.embeddings.advance_run(session_id, event, self._queue_embedding_request)
+        except Exception:
+            self.log("Automatic embedding continuation failed; inspect the run status.", "WARNING")
+
     def _embedding_api(self, method, parts, body=None):
         """Keep profiles and selected result collections in the local workspace."""
         def queue(ref, request):
             """Forward only a resolved execution request to the central broker."""
-            session = self._local_session(ref)
-            if not session:
-                return 404, {"error": "session_not_found"}
-            if session.get("agent_type") != "go" or "pe" not in session.get("capabilities", []):
-                return 409, {"error": "requires_go_agent_with_pe_support"}
-            status, catalog, _ = self._proxy("GET", "/api/v1/plugins")
-            if status != 200:
-                return status, {"error": "embedding_plugin_catalog_unavailable"}
-            plugins = catalog.get("plugins") if isinstance(catalog, dict) else None
-            if not isinstance(plugins, list):
-                return 502, {"error": "embedding_plugin_catalog_unavailable"}
-            if not any(isinstance(row, dict) and row.get("name") == request["plugin"] for row in plugins):
-                return 409, {"error": "embedding_plugin_unavailable", "required_plugin": request["plugin"],
-                             "message": "Install the current autonomous embeddings DLL in this workspace. Do not substitute another DLL or use the plugin command envelope."}
-            status, payload, _ = self._proxy("POST", f"/api/v1/sessions/{session['id']}/pe", request)
-            return status, payload
+            return self._queue_embedding_request(ref, request)
 
         def event(ref, event_id):
             """Resolve an exact event from local owned session history."""
@@ -1575,7 +1589,10 @@ class WorkspaceService:
             rows = self.store.get_events(session["id"], since=event_id - 1, limit=1)
             return session["id"], next((e for e in rows or [] if e.get("id") == event_id), None)
 
-        status, payload = embedding_api(self.store.embeddings, method, parts, body, queue, event)
+        status, payload = embedding_api(
+            self.store.embeddings, method, parts, body, queue, event,
+            resolve=self._resolve_local_session_id,
+        )
         return status, payload, "application/json"
 
     def get_json(self, path: str, qs: dict[str, list[str]]) -> tuple[int, Any, str] | None:

@@ -13,7 +13,7 @@ CURRENT_TOOL_ROUND = ContextVar('rmm_current_tool_round', default=None)
 
 READ_TOOLS = frozenset({
     "health", "list_sessions", "get_session", "get_events",
-    "list_plugins", "list_ai_jobs", "get_ai_job",
+    "list_plugins", "list_ai_jobs", "get_ai_job", "embedding_runs",
 })
 CONCURRENCY_GUIDANCE = (
     "\n\nRequest independent tool calls together in the same model round. "

@@ -347,7 +347,7 @@ test('run feedback stays beside the button for validation, API rejection, and su
     ui.get('name').value = 'strategy'; await ui.click('save');
     ui.get('documents').value = 'C:\\Lab';
     await ui.click('run');
-    assert.match(ui.get('run-status').textContent, runResponse.status === 200 ? /Queued for selected-agent/ : /Run failed: embedding_plugin_not_installed/);
+    assert.match(ui.get('run-status').textContent, runResponse.status === 200 ? /Automatic embedding run started for selected-agent/ : /Run failed: embedding_plugin_not_installed/);
     assert.equal(ui.get('run').disabled, false);
     ui.get('session').value = 'explicit-agent'; await ui.click('open');
     assert.equal(ui.get('session').value, 'explicit-agent');

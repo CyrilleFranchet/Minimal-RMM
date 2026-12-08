@@ -84,13 +84,11 @@ func loadPluginPEPowershellHostContext(ctx context.Context, client *http.Client,
 		if errors.Is(err, errPluginNeedsLogon) {
 			creds, _ := logonCredsFromError(err)
 			args := pluginLogonPowerShellArgs(executable)
-			return runPluginWithLogonW(ctx, args, cmd.Stdin, &creds, "RMM_PLUGIN_HOST_SCRIPT="+script)
-		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "", fmt.Errorf("plugin timed out after %s", pluginRunTimeout)
+			result, runErr := runPluginWithLogonW(ctx, args, cmd.Stdin, &creds, "RMM_PLUGIN_HOST_SCRIPT="+script)
+			return result, pluginRunError(ctx, runErr)
 		}
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", pluginRunError(ctx, err)
 		}
 		message := strings.TrimSpace(stderr.String())
 		if message == "" {
@@ -139,13 +137,11 @@ func loadPluginPEPowershellLibraryHost(ctx context.Context, data []byte, exportN
 				return "", fmt.Errorf("grant plugin read access to %s: %w", identity, icaclsErr)
 			}
 			args := pluginLogonPowerShellArgs(executable)
-			return runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds, "RMM_PLUGIN_HOST_SCRIPT="+script)
-		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "", fmt.Errorf("plugin timed out after %s", pluginRunTimeout)
+			result, runErr := runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds, "RMM_PLUGIN_HOST_SCRIPT="+script)
+			return result, pluginRunError(ctx, runErr)
 		}
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", pluginRunError(ctx, err)
 		}
 		message := strings.TrimSpace(stderr.String())
 		if message == "" {

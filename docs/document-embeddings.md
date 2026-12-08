@@ -24,6 +24,12 @@ DLL from the updated plugin source before using these fields. Updating the
 WebUI/server alone does not update the installed DLL; older binaries can
 reject the new request fields.
 
+After installing a DLL built from the current source, set
+`RMM_PLUGIN_EXTENDED_EMBEDDINGS=1` on the storage-owner service when using
+explicit `limits`, `omit_vectors`, or a manually supplied recovery token.
+Automatic follow-up batches do not require that switch once the DLL itself has
+returned a continuation token, because that output proves continuation support.
+
 Before queuing work, the workspace embeddings API now checks the central
 plugin catalog under the current workspace identity. The exact installed name
 must be `document-embeddings-autonomous.dll`. A missing artifact returns HTTP
@@ -190,13 +196,14 @@ oversize batches are rejected before queuing rather than silently truncated.
 
 All surfaces (REST, CLI, MCP, WebUI) accept an optional `limits` object with
 five integer keys. Omitted keys use the default; values above the hard ceiling
-or below 1 are rejected.
+or below 1 are rejected, except `max_tokens_per_document: 0`, which disables
+that optional preflight token limit.
 
 | Key | Default | Hard ceiling | Purpose |
 | --- | ---: | ---: | --- |
 | `max_file_bytes` | 20 MiB | 64 MiB | Maximum size per input file |
 | `max_docx_xml_bytes` | 8 MiB | 32 MiB | Maximum decompressed XML per DOCX |
-| `max_tokens_per_document` | 65 536 | 262 144 | Token budget per document |
+| `max_tokens_per_document` | 0 (disabled) | 262 144 | Optional token budget per document |
 | `max_documents` | 32 | 256 | Documents per batch |
 | `max_depth` | 8 | 16 | Directory recursion depth |
 
@@ -204,25 +211,43 @@ CLI flags: `--max-file-bytes`, `--max-docx-xml-bytes`, `--max-tokens-per-documen
 `--max-documents`, `--max-depth`. The WebUI exposes them in a collapsible
 **Limits** section under the run controls.
 
-### Batch continuation
+### Automatic continuation
 
-When a directory contains more files than one batch allows, the plugin may
-return `has_more: true` and a `continuation_token` in the result. Pass that
-token back as `continuation_token` with an empty or additional document list to
-resume from where the previous batch left off. The token is an opaque
-base64url-encoded string carrying the directory path and cursor position.
+When a directory contains more files than one batch allows, or when the
+autonomous DLL reaches its nine-minute work budget inside the agent's
+ten-minute one-shot plugin timeout, the plugin may return `has_more: true` and
+a `continuation_token` in the result. The storage owner now treats that token
+as an internal transport detail: `POST /api/v1/embeddings/run` creates an
+automatic run record, watches the matching plugin output event, and queues the
+next batch with the same ordered document list until the plugin stops returning
+`has_more`.
+
+A single document that consumes the full work budget is returned as a
+per-document error so continuation advances instead of repeating the same
+timeout forever. The token remains an opaque base64url-encoded string carrying
+the document-list hash and cursor position. The REST request still accepts
+`continuation_token` for recovery from an older manually managed run, but
+normal WebUI, CLI, and MCP callers do not need to replay it.
 
 ```bash
 python rmm_cli.py embeddings run strategy --session SESSION_ID \
   --document 'C:\Lab' --max-documents 64
 
-# If the result contains continuation_token:
-python rmm_cli.py embeddings run strategy --session SESSION_ID \
-  --continuation-token TOKEN_FROM_RESULT
+# Inspect automatic progress without resubmitting work:
+python rmm_cli.py embeddings runs list
+python rmm_cli.py embeddings runs get RUN_ID
 ```
 
-The WebUI shows a **Continue batch** button when a continuation token is
-available. MCP and OPENAI tool schemas include `continuation_token`.
+The initial run response includes `run_id` and `automatic_continuation: true`.
+Run status includes retained batch `event_ids`, `batch_count`, document/error/
+copy counts, and terminal `succeeded`, `failed`, or `interrupted` state. Batch
+output events remain in session history as evidence; the run ledger does not
+duplicate their vectors. If the storage-owner service restarts while a run is
+queued or running, it marks that run `interrupted` and does not replay the last
+command because its final side effects are uncertain. Inspect retained events
+before starting replacement work. The WebUI starts the automatic run directly.
+MCP exposes `embedding_runs`; the lower-level `continuation_token` field remains
+available only for recovery and backwards compatibility.
 
 ### Omit vectors
 
@@ -406,7 +431,9 @@ established by the service, never by a `user_id` or namespace in input JSON.
 | `GET /api/v1/embeddings/profiles/{name}` | Full `record` | `embedding_profiles(action="get", name=…)` |
 | `POST /api/v1/embeddings/profiles/{name}` | `{ "config": { … } }` | `embedding_profiles(action="save", name=…, config=…)` |
 | `DELETE /api/v1/embeddings/profiles/{name}` | `{ "ok": true }` | `embedding_profiles(action="delete", name=…)` |
-| `POST /api/v1/embeddings/run` | `{ "session_ref", "profile", "documents": […], "limits"?: {…}, "continuation_token"?: "…", "omit_vectors"?: bool }` | `run_embeddings` |
+| `POST /api/v1/embeddings/run` | `{ "session_ref", "profile", "documents": […], "limits"?: {…}, "continuation_token"?: "…", "omit_vectors"?: bool }` -> `{ "run_id", "automatic_continuation": true, … }` | `run_embeddings` |
+| `GET /api/v1/embeddings/runs` | Recent automatic run metadata | `embedding_runs(action="list")` |
+| `GET /api/v1/embeddings/runs/{id}` | One automatic run, including batch event IDs and counts | `embedding_runs(action="get", run_id=…)` |
 | `GET /api/v1/embeddings/results` | Collection metadata | `embedding_results(action="list")` |
 | `GET /api/v1/embeddings/results/{id}` | Full `record`, including `result` | `embedding_results(action="get", name=…)` |
 | `POST /api/v1/embeddings/results` | `{ "session_ref", "event_id": 42 }` | `embedding_results(action="save", session_ref=…, event_id=42)` |
@@ -422,24 +449,25 @@ a workspace-local error; there is no shared server-owned profile fallback.
 
 | Symbol | Responsibility |
 | --- | --- |
-| `EmbeddingError` | Invalid configuration/request/result error |
+| `EmbeddingError`, `EmbeddingRunConflict` | Invalid configuration/request/result errors and active-run conflicts |
 | `encode`, `text`, `fields` | Strict JSON, bounded UTF-8 strings, and field allowlists |
-| `profile_config`, `plugin_request`, `result_payload` | Normalize profiles, bound final requests, validate selected output |
+| `profile_config`, `plugin_request`, `plugin_command`, `result_payload` | Normalize profiles, bound final requests, derive exact PE commands, validate selected output |
 | `validate_limits` | Merge optional per-request limits with defaults, reject values above hard ceilings |
 | `encode_continuation_token`, `decode_continuation_token` | Base64url token encoding/decoding for batch continuation |
 | `DEFAULT_LIMITS`, `HARD_CEILINGS` | Per-request limit defaults and hard ceilings |
 | `DEFAULT_PROFILE_PATH`, `default_profile` | Locate, read, and validate the canonical repository preset independently of the working directory |
-| `EmbeddingStore.__init__`, `close` | Owner-only SQLite setup and connection lifecycle |
+| `EmbeddingStore.__init__`, `close` | Owner-only SQLite setup, restart interruption of unfinished runs, and connection lifecycle |
 | `EmbeddingStore.get`, `put`, `delete` | Parameterized record access and atomic writes |
+| `EmbeddingStore._public_run`, `_run_error`, `begin_run`, `advance_run`, `fail_run`, `get_run`, `list_runs` | Project safe run metadata, bound stored errors, persist run state, correlate output events, and queue bounded continuations |
 | `embedding_api` | Shared profile, queue, and result REST dispatch |
-| `RMMServer.embedding_store` | Legacy helper; central storage operations are refused |
+| `RMMServer.embedding_store`, `queue_embedding_request`, `advance_embedding_run` | Server-owned run storage, PE dispatch, and output-driven continuation |
 | `RMMHandler._handle_embeddings`, nested `queue`/`event` | Server scope guard, execution, exact history lookup |
-| `WorkspaceService._embedding_api`, nested `queue`/`event` | Local persistence, central execution forwarding, owned event lookup |
-| `RmmApiClient.embedding_profiles`, `run_embeddings`, `embedding_results` | CLI/MCP HTTP operations |
+| `WorkspaceService._embedding_api`, `_queue_embedding_request`, `_advance_embedding_run` | Local persistence, central execution forwarding, and output-driven continuation |
+| `RmmApiClient.embedding_profiles`, `run_embeddings`, `embedding_runs`, `embedding_results` | CLI/MCP HTTP operations |
 | `cmd_embeddings` | CLI JSON import/export and command dispatch |
-| `tool_embedding_profiles`, `tool_run_embeddings`, `tool_embedding_results` | Shared AI/MCP tool handlers |
+| `tool_embedding_profiles`, `tool_run_embeddings`, `tool_embedding_runs`, `tool_embedding_results` | Shared AI/MCP tool handlers |
 | `compact_embedding_payload` | Vector-free AI/MCP projection; leaves persisted results unchanged |
-| MCP `embedding_profiles`, `run_embeddings`, `embedding_results` | Typed FastMCP wrappers |
+| MCP `embedding_profiles`, `run_embeddings`, `embedding_runs`, `embedding_results` | Typed FastMCP wrappers |
 | JS `message`, `request`, `perform` | Status messages, authenticated API calls, busy/error handling |
 | JS `readForm`, `fillForm`, `download` | Edit/import/export configuration and result JSON |
 | JS `modelFromForm`, `fillModel`, `syncPreset` | Preserve model settings and identify the tested preset or custom configuration |

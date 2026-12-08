@@ -95,11 +95,17 @@ def tool_embedding_profiles(client, action="list", name="", config=None):
 
 def tool_run_embeddings(client, session_ref, profile, documents, limits=None,
                          continuation_token=None, omit_vectors=False):
-    """Queue explicit file or directory paths using a previously saved profile."""
+    """Start an automatic embedding run using a previously saved profile."""
     code, data = client.run_embeddings(session_ref, profile, documents,
                                         limits=limits,
                                         continuation_token=continuation_token,
                                         omit_vectors=bool(omit_vectors))
+    return _json_result({"ok": code == 200, "status": code, "data": data})
+
+
+def tool_embedding_runs(client, action="list", run_id=""):
+    """Read automatic embedding run state without replaying work."""
+    code, data = client.embedding_runs(action, run_id)
     return _json_result({"ok": code == 200, "status": code, "data": data})
 
 
@@ -1140,6 +1146,7 @@ TOOL_HANDLERS = {
     "settings": lambda c, a: tool_settings(c, a.get("action", "show"), a.get("settings")),
     "embedding_profiles": lambda c, a: tool_embedding_profiles(c, a.get("action", "list"), a.get("name", ""), a.get("config")),
     "run_embeddings": lambda c, a: tool_run_embeddings(c, a["session_ref"], a["profile"], a["documents"], a.get("limits"), a.get("continuation_token"), a.get("omit_vectors", True)),
+    "embedding_runs": lambda c, a: tool_embedding_runs(c, a.get("action", "list"), a.get("run_id", "")),
     "embedding_results": lambda c, a: tool_embedding_results(c, a.get("action", "list"), a.get("name", ""), a.get("session_ref", ""), a.get("event_id", 0)),
     "health": lambda c, a: tool_health(c),
     "list_sessions": lambda c, a: tool_list_sessions(c),
@@ -2354,8 +2361,8 @@ OPENAI_TOOLS.extend(
                'description': 'Classify explicit authorized files or directories (including UNC) using a saved profile. '
                               'Requires document-embeddings-autonomous.dll and a Go PE agent. Missing DLL is a deployment blocker: '
                               'do not substitute document-embeddings.dll or retry via queue_pe_load command=Run. '
-                              'Inspect the profile first: copy_documents may copy matching files. Queued is not completed; inspect matching session events. '
-                              'Optional limits override defaults within hard ceilings; continuation_token resumes a previous incomplete batch; '
+                              'Inspect the profile first: copy_documents may copy matching files. The server automatically queues continuation batches and returns a run_id; queued is not completed. '
+                              'Use embedding_runs or matching session events to inspect completion. Optional limits override defaults within hard ceilings; continuation_token is only for recovery from an older manual run; '
                               'omit_vectors returns classifications without vectors to reduce response size.',
                'parameters': {'type': 'object',
                               'properties': {'session_ref': {'type': 'string'},
@@ -2375,6 +2382,14 @@ OPENAI_TOOLS.extend(
                                              'omit_vectors': {'type': 'boolean', 'default': True,
                                                               'description': 'Defaults to true: returns classifications without embedding vectors to preserve context. Set false to include raw vectors.'}},
                               'required': ['session_ref', 'profile', 'documents']}}},
+ {'type': 'function',
+  'function': {'name': 'embedding_runs',
+               'description': 'List or read automatic embedding run state. A succeeded run has consumed every plugin continuation token; an interrupted run was not replayed after storage-owner restart. event_ids identify the batch outputs retained in session history.',
+               'parameters': {'type': 'object',
+                              'properties': {'action': {'type': 'string',
+                                                        'enum': ['list', 'get']},
+                                             'run_id': {'type': 'string'}},
+                              'required': []}}},
  {'type': 'function',
   'function': {'name': 'embedding_results',
                'description': 'List/get/save/delete saved embedding results. Save requires exact '

@@ -51,10 +51,15 @@ _PLUGIN_EXTENDED_FIELDS = frozenset(("limits", "continuation_token", "omit_vecto
 _PLUGIN_EXTENDED_FIELDS_SUPPORTED = os.environ.get(
     "RMM_PLUGIN_EXTENDED_EMBEDDINGS", ""
 ).lower() in ("1", "true", "yes")
+RUN_RESTART_ERROR = "Storage owner restarted; automatic continuation was not replayed."
 
 
 class EmbeddingError(ValueError):
     """Invalid embedding configuration, request, or result."""
+
+
+class EmbeddingRunConflict(EmbeddingError):
+    """A session already has an automatic embedding run in progress."""
 
 
 def validate_limits(limits):
@@ -218,12 +223,15 @@ def default_profile():
     return profile_config(json.loads(DEFAULT_PROFILE_PATH.read_text(encoding="utf-8")))
 
 
-def plugin_request(config, documents, limits=None, continuation_token=None, omit_vectors=False):
+def plugin_request(config, documents, limits=None, continuation_token=None, omit_vectors=False,
+                   automatic_continuation=False):
     """Build a bounded request for explicit documents without silent truncation.
 
     *limits* overrides per-request defaults within hard ceilings.
     *continuation_token* resumes a previous incomplete batch.
     *omit_vectors* asks the plugin to return classifications without vectors.
+    *automatic_continuation* allows a server-generated follow-up after the
+    plugin itself proved that it understands continuation tokens.
     """
     merged_limits = validate_limits(limits)
     max_docs = merged_limits["max_documents"]
@@ -243,11 +251,13 @@ def plugin_request(config, documents, limits=None, continuation_token=None, omit
     # companion plugin's request decoder rejects unknown fields, so sending
     # ``limits`` unconditionally breaks backward compatibility with plugins
     # that predate the configurable-limits feature.
-    has_extended = limits is not None or continuation_token is not None or omit_vectors
+    has_extended = not automatic_continuation and (
+        limits is not None or continuation_token is not None or omit_vectors
+    )
     if has_extended and not _PLUGIN_EXTENDED_FIELDS_SUPPORTED:
         raise EmbeddingError(
             "the deployed plugin does not yet support limits, continuation, "
-            "or omit_vectors — rebuild the plugin from the current agent-go tree")
+            "or omit_vectors — rebuild the autonomous embeddings DLL from the current plugin source")
     if limits is not None:
         payload["limits"] = merged_limits
     if continuation_token is not None:
@@ -264,12 +274,18 @@ def plugin_request(config, documents, limits=None, continuation_token=None, omit
     return {"plugin": PLUGIN, "export": "Run", "input": value}
 
 
+def plugin_command(request):
+    """Return the exact one-shot command used for one embedding plugin request."""
+    return f"__PE_LOAD__ {request['plugin']} {request['export']} {request['input']}"
+
+
 def result_payload(event):
     """Validate explicitly selected output before saving an embedding collection.
 
     The plugin may include ``continuation_token`` and ``has_more`` when a
-    directory contains more files than one batch permits.  These fields are
-    preserved in the validated output so callers can decide to continue.
+    directory contains more files than one batch permits or a run reaches its
+    internal work budget. These fields are preserved in the validated output
+    for automatic run orchestration and retained evidence.
     """
     if not isinstance(event, dict) or event.get("type") != "output":
         raise EmbeddingError("select an output event containing embedding JSON")
@@ -379,7 +395,7 @@ def compact_embedding_payload(value):
 
 
 class EmbeddingStore:
-    """Own profile and result tables in a server or workspace SQLite database."""
+    """Own profile, result, and automatic-run tables in one owner SQLite database."""
 
     def __init__(self, path):
         path = Path(path)
@@ -393,6 +409,34 @@ class EmbeddingStore:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("CREATE TABLE IF NOT EXISTS embedding_records (kind TEXT, name TEXT, payload TEXT NOT NULL, PRIMARY KEY(kind,name))")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS embedding_runs (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            profile TEXT NOT NULL,
+            request TEXT NOT NULL,
+            expected_command TEXT NOT NULL,
+            state TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            completed_at TEXT,
+            batch_count INTEGER NOT NULL DEFAULT 0,
+            event_ids TEXT NOT NULL DEFAULT '[]',
+            document_count INTEGER NOT NULL DEFAULT 0,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            copied_count INTEGER NOT NULL DEFAULT 0,
+            copy_directories TEXT NOT NULL DEFAULT '[]',
+            error TEXT
+        )""")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS embedding_runs_session_state "
+            "ON embedding_runs(session_id,state)"
+        )
+        now = datetime.now(timezone.utc).isoformat()
+        self.db.execute(
+            "UPDATE embedding_runs SET state='interrupted',updated_at=?,completed_at=?,error=? "
+            "WHERE state IN ('queued','running')",
+            (now, now, RUN_RESTART_ERROR),
+        )
         self.db.commit()
 
     def close(self):
@@ -424,8 +468,218 @@ class EmbeddingStore:
             self.db.commit()
         return bool(cursor.rowcount)
 
+    @staticmethod
+    def _public_run(row):
+        """Decode one automatic run without exposing plugin input or expected commands."""
+        if row is None:
+            return None
+        run = dict(row)
+        run["status"] = run.pop("state")
+        run["event_ids"] = json.loads(run["event_ids"])
+        run["copy_directories"] = json.loads(run["copy_directories"])
+        run.pop("request", None)
+        run.pop("expected_command", None)
+        return run
 
-def embedding_api(store, method, parts, body=None, queue=None, event=None):
+    @staticmethod
+    def _run_error(value):
+        """Bound one stored run error without preserving control characters."""
+        message = "".join(char if ord(char) >= 32 else " " for char in str(value or "queue_failed"))
+        return message[:4096].strip() or "queue_failed"
+
+    def get_run(self, run_id):
+        """Read one automatic embedding run by ID."""
+        with self.lock:
+            row = self.db.execute("SELECT * FROM embedding_runs WHERE id=?", (run_id,)).fetchone()
+        return self._public_run(row)
+
+    def list_runs(self, limit=50):
+        """List recent automatic embedding runs without large plugin payloads."""
+        limit = max(1, min(int(limit), 100))
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM embedding_runs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [self._public_run(row) for row in rows]
+
+    def begin_run(self, session_id, profile, request_spec, expected_command):
+        """Persist one automatic run before its first plugin command is queued."""
+        session_id = text(session_id, "session reference", 128)
+        profile = text(profile, "profile", 64)
+        text(expected_command, "embedding command", 8192)
+        now = datetime.now(timezone.utc).isoformat()
+        run_id = uuid.uuid4().hex
+        with self.lock:
+            active = self.db.execute(
+                "SELECT id FROM embedding_runs WHERE session_id=? AND state IN ('queued','running')",
+                (session_id,),
+            ).fetchone()
+            if active is not None:
+                raise EmbeddingRunConflict("embedding_run_active")
+            self.db.execute(
+                "INSERT INTO embedding_runs "
+                "(id,session_id,profile,request,expected_command,state,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,'queued',?,?)",
+                (run_id, session_id, profile, encode(request_spec), expected_command, now, now),
+            )
+            self.db.commit()
+            row = self.db.execute("SELECT * FROM embedding_runs WHERE id=?", (run_id,)).fetchone()
+        return self._public_run(row)
+
+    def fail_run(self, run_id, error):
+        """Mark an automatic run failed without overwriting a terminal state."""
+        message = self._run_error(error)
+        now = datetime.now(timezone.utc).isoformat()
+        with self.lock:
+            self.db.execute(
+                "UPDATE embedding_runs SET state='failed',error=?,updated_at=?,completed_at=? "
+                "WHERE id=? AND state IN ('queued','running')",
+                (message, now, now, run_id),
+            )
+            self.db.commit()
+            row = self.db.execute("SELECT * FROM embedding_runs WHERE id=?", (run_id,)).fetchone()
+        return self._public_run(row)
+
+    def advance_run(self, session_id, event, queue):
+        """Consume one matching plugin event and queue its continuation automatically."""
+        if not isinstance(event, dict) or event.get("type") != "output" or not callable(queue):
+            return None
+        command = event.get("command")
+        if not isinstance(command, str) or not command:
+            return None
+        with self.lock:
+            row = self.db.execute(
+                "SELECT * FROM embedding_runs WHERE session_id=? AND expected_command=? "
+                "AND state IN ('queued','running') ORDER BY created_at LIMIT 1",
+                (session_id, command),
+            ).fetchone()
+            if row is None:
+                return None
+            run = dict(row)
+            event_ids = json.loads(run["event_ids"])
+            try:
+                event_id = int(event.get("id"))
+            except (TypeError, ValueError):
+                event_id = 0
+            if event_id > 0 and event_id in event_ids:
+                return self._public_run(row)
+            try:
+                value = result_payload(event)
+            except EmbeddingError:
+                body = str(event.get("body") or "")
+                error = self._run_error(body) if body.startswith("Plugin failed:") else "plugin output was not a valid embedding result"
+                now = datetime.now(timezone.utc).isoformat()
+                if event_id > 0:
+                    event_ids.append(event_id)
+                self.db.execute(
+                    "UPDATE embedding_runs SET state='failed',event_ids=?,error=?,updated_at=?,completed_at=? "
+                    "WHERE id=?",
+                    (encode(event_ids), error, now, now, run["id"]),
+                )
+                self.db.commit()
+                return self.get_run(run["id"])
+
+            if event_id > 0:
+                event_ids.append(event_id)
+            rows = value["results"]
+            document_count = run["document_count"] + len(rows)
+            error_count = run["error_count"] + sum(bool(item.get("error")) for item in rows)
+            copied_count = run["copied_count"] + sum(bool(item.get("copied_to")) for item in rows)
+            copy_directories = json.loads(run["copy_directories"])
+            if value.get("copy_directory") and value["copy_directory"] not in copy_directories:
+                copy_directories.append(value["copy_directory"])
+            batch_count = run["batch_count"] + 1
+            now = datetime.now(timezone.utc).isoformat()
+
+            if value.get("has_more"):
+                token = value.get("continuation_token")
+                if not token:
+                    self.db.execute(
+                        "UPDATE embedding_runs SET state='failed',batch_count=?,event_ids=?,"
+                        "document_count=?,error_count=?,copied_count=?,copy_directories=?,"
+                        "error=?,updated_at=?,completed_at=? WHERE id=?",
+                        (batch_count, encode(event_ids), document_count, error_count, copied_count,
+                         encode(copy_directories), "plugin requested continuation without a continuation token",
+                         now, now, run["id"]),
+                    )
+                    self.db.commit()
+                    return self.get_run(run["id"])
+                request_spec = json.loads(run["request"])
+                try:
+                    _path_hash, cursor = decode_continuation_token(token)
+                    previous = request_spec.get("continuation_token")
+                    previous_cursor = decode_continuation_token(previous)[1] if previous else -1
+                except (EmbeddingError, TypeError, ValueError):
+                    cursor, previous_cursor = -1, -1
+                if cursor <= previous_cursor:
+                    self.db.execute(
+                        "UPDATE embedding_runs SET state='failed',batch_count=?,event_ids=?,"
+                        "document_count=?,error_count=?,copied_count=?,copy_directories=?,"
+                        "error=?,updated_at=?,completed_at=? WHERE id=?",
+                        (batch_count, encode(event_ids), document_count, error_count, copied_count,
+                         encode(copy_directories), "plugin continuation did not advance",
+                         now, now, run["id"]),
+                    )
+                    self.db.commit()
+                    return self.get_run(run["id"])
+                request_spec["continuation_token"] = token
+                try:
+                    request = plugin_request(
+                        request_spec["config"],
+                        request_spec["documents"],
+                        limits=request_spec.get("limits"),
+                        continuation_token=token,
+                        omit_vectors=bool(request_spec.get("omit_vectors")),
+                        automatic_continuation=True,
+                    )
+                except EmbeddingError as exc:
+                    self.db.execute(
+                        "UPDATE embedding_runs SET state='failed',batch_count=?,event_ids=?,"
+                        "document_count=?,error_count=?,copied_count=?,copy_directories=?,"
+                        "error=?,updated_at=?,completed_at=? WHERE id=?",
+                        (batch_count, encode(event_ids), document_count, error_count, copied_count,
+                         encode(copy_directories), self._run_error(exc), now, now, run["id"]),
+                    )
+                    self.db.commit()
+                    return self.get_run(run["id"])
+                try:
+                    status, payload = queue(session_id, request)
+                except Exception:
+                    status, payload = 503, {"error": "queue_failed"}
+                if status != 200:
+                    detail = payload.get("error") if isinstance(payload, dict) else "queue_failed"
+                    self.db.execute(
+                        "UPDATE embedding_runs SET state='failed',batch_count=?,event_ids=?,"
+                        "document_count=?,error_count=?,copied_count=?,copy_directories=?,"
+                        "error=?,updated_at=?,completed_at=? WHERE id=?",
+                        (batch_count, encode(event_ids), document_count, error_count, copied_count,
+                         encode(copy_directories), self._run_error(f"continuation queue failed: {detail}"),
+                         now, now, run["id"]),
+                    )
+                    self.db.commit()
+                    return self.get_run(run["id"])
+                self.db.execute(
+                    "UPDATE embedding_runs SET request=?,expected_command=?,state='queued',"
+                    "batch_count=?,event_ids=?,document_count=?,error_count=?,copied_count=?,"
+                    "copy_directories=?,updated_at=? WHERE id=?",
+                    (encode(request_spec), plugin_command(request), batch_count, encode(event_ids),
+                     document_count, error_count, copied_count, encode(copy_directories), now, run["id"]),
+                )
+                self.db.commit()
+                return self.get_run(run["id"])
+
+            self.db.execute(
+                "UPDATE embedding_runs SET state='succeeded',batch_count=?,event_ids=?,"
+                "document_count=?,error_count=?,copied_count=?,copy_directories=?,"
+                "updated_at=?,completed_at=? WHERE id=?",
+                (batch_count, encode(event_ids), document_count, error_count, copied_count,
+                 encode(copy_directories), now, now, run["id"]),
+            )
+            self.db.commit()
+            return self.get_run(run["id"])
+
+
+def embedding_api(store, method, parts, body=None, queue=None, event=None, resolve=None):
     """Dispatch the same local-owner API for server, workspace, CLI, and MCP."""
     body = {} if body is None else body
     try:
@@ -440,22 +694,51 @@ def embedding_api(store, method, parts, body=None, queue=None, event=None):
             allowed_run = ("profile", "session_ref", "documents",
                            "limits", "continuation_token", "omit_vectors")
             fields(body, allowed_run, "run")
-            profile = store.get("profiles", text(body.get("profile"), "profile", 64))
+            profile_name = text(body.get("profile"), "profile", 64)
+            profile = store.get("profiles", profile_name)
             if profile is None:
                 return 404, {"error": "profile_not_found"}
             omit = body.get("omit_vectors")
             if omit is not None and type(omit) is not bool:
                 raise EmbeddingError("omit_vectors must be a boolean")
-            return queue(
-                text(body.get("session_ref"), "session reference", 128),
-                plugin_request(
-                    profile["config"],
-                    body.get("documents", []),
-                    limits=body.get("limits"),
-                    continuation_token=body.get("continuation_token"),
-                    omit_vectors=bool(omit),
-                ),
+            session_ref = text(body.get("session_ref"), "session reference", 128)
+            session_id = resolve(session_ref) if callable(resolve) else session_ref
+            if not session_id:
+                return 404, {"error": "session_not_found"}
+            request_spec = {
+                "config": profile["config"],
+                "documents": body.get("documents", []),
+                "limits": body.get("limits"),
+                "continuation_token": body.get("continuation_token"),
+                "omit_vectors": bool(omit),
+            }
+            request = plugin_request(
+                request_spec["config"],
+                request_spec["documents"],
+                limits=request_spec["limits"],
+                continuation_token=request_spec["continuation_token"],
+                omit_vectors=request_spec["omit_vectors"],
             )
+            run = store.begin_run(session_id, profile_name, request_spec, plugin_command(request))
+            try:
+                status, payload = queue(session_id, request)
+            except Exception:
+                status, payload = 503, {"error": "queue_failed"}
+            if status != 200:
+                store.fail_run(run["id"], payload.get("error", "queue_failed") if isinstance(payload, dict) else "queue_failed")
+                return status, payload
+            payload = dict(payload) if isinstance(payload, dict) else {"ok": True}
+            payload.update({"run_id": run["id"], "automatic_continuation": True})
+            return status, payload
+        if parts == ["embeddings", "runs"]:
+            if method != "GET":
+                return 405, {"error": "method_not_allowed"}
+            return 200, {"runs": store.list_runs()}
+        if len(parts) == 3 and parts[:2] == ["embeddings", "runs"]:
+            if method != "GET":
+                return 405, {"error": "method_not_allowed"}
+            run = store.get_run(text(parts[2], "run id", 64))
+            return (404, {"error": "not_found"}) if run is None else (200, {"run": run})
         if len(parts) not in (2, 3) or parts[0] != "embeddings" or parts[1] not in ("profiles", "results"):
             return 404, {"error": "not_found"}
         kind = parts[1]
@@ -483,5 +766,7 @@ def embedding_api(store, method, parts, body=None, queue=None, event=None):
             name = uuid.uuid5(uuid.NAMESPACE_URL, f"{sid}/{event_id}").hex
             return 200, {"record": store.put(kind, name, {"session_id": sid, "event_id": event_id, "model": value["model"], "document_count": len(value["results"]), "result": value})}
         return 405, {"error": "method_not_allowed"}
+    except EmbeddingRunConflict as exc:
+        return 409, {"error": str(exc)}
     except (EmbeddingError, TypeError, ValueError) as exc:
         return 400, {"error": str(exc)}

@@ -139,16 +139,15 @@ func loadPluginPEContext(ctx context.Context, client *http.Client, cfg *config, 
 					return "", fmt.Errorf("grant plugin read access to %s: %w", identity, icaclsErr)
 				}
 				args = []string{os.Args[0], "--plugin-library-child", exportName, stagedPath}
-				return runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds)
+				result, runErr := runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds)
+				return result, pluginRunError(ctx, runErr)
 			}
 			args = []string{os.Args[0], "--plugin-child", exportName}
-			return runPluginWithLogonW(ctx, args, framePluginForChild(data, input), &creds)
-		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "", fmt.Errorf("plugin timed out after %s", pluginRunTimeout)
+			result, runErr := runPluginWithLogonW(ctx, args, framePluginForChild(data, input), &creds)
+			return result, pluginRunError(ctx, runErr)
 		}
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", pluginRunError(ctx, err)
 		}
 		message := strings.TrimSpace(stderr.String())
 		if message == "" {
@@ -158,8 +157,6 @@ func loadPluginPEContext(ctx context.Context, client *http.Client, cfg *config, 
 	}
 	return strings.TrimRight(stdout.String(), "\x00\r\n"), nil
 }
-
-const pluginRunTimeout = 10 * time.Minute
 
 // runPluginChild reads one length-prefixed DLL and input from stdin, maps the
 // image in this child, and writes the plugin result to stdout.

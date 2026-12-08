@@ -11,7 +11,7 @@ from http.server import ThreadingHTTPServer
 
 from rmm_embeddings import (EmbeddingError, EmbeddingStore, default_profile, embedding_api, profile_config,
                              plugin_request, result_payload, validate_limits, encode_continuation_token,
-                             decode_continuation_token, DEFAULT_LIMITS, HARD_CEILINGS)
+                             decode_continuation_token, plugin_command, DEFAULT_LIMITS, HARD_CEILINGS)
 import rmm_embeddings as _rmm_embeddings_mod
 from rmm_tools import tool_embedding_profiles, tool_run_embeddings, tool_embedding_results, OPENAI_TOOLS
 from rmm_cli import RmmApiClient, build_parser
@@ -21,7 +21,7 @@ from workspace_service import WorkspaceService, WorkspaceRequestHandler
 CONFIG = json.loads((Path(__file__).resolve().parents[1] / "examples/embedding-profile.json").read_text())
 
 
-def output_event(event_id=4, has_more=False, continuation_token=None):
+def output_event(event_id=4, has_more=False, continuation_token=None, command=None):
     """Return one embedding output fixture, independent of unrelated events."""
     body = {
         "model": CONFIG["model"]["repo"], "revision": CONFIG["model"]["revision"],
@@ -32,7 +32,10 @@ def output_event(event_id=4, has_more=False, continuation_token=None):
         body["has_more"] = True
     if continuation_token is not None:
         body["continuation_token"] = continuation_token
-    return {"id": event_id, "type": "output", "body": json.dumps(body)}
+    event = {"id": event_id, "type": "output", "body": json.dumps(body)}
+    if command is not None:
+        event["command"] = command
+    return event
 
 
 class EmbeddingValidationTests(unittest.TestCase):
@@ -441,6 +444,58 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
         req = plugin_request(CONFIG, ["C:\\a.txt"])
         self.assertIn("input", req)
 
+    def test_automatic_continuation_bypasses_legacy_gate_only_after_plugin_output(self):
+        _rmm_embeddings_mod._PLUGIN_EXTENDED_FIELDS_SUPPORTED = False
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            queued = []
+
+            def fake_queue(session_ref, request):
+                queued.append(request)
+                return 200, {"ok": True, "session_id": session_ref}
+
+            status, payload = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s1", "documents": [r"C:\Lab"]},
+                queue=fake_queue,
+            )
+            self.assertEqual(status, 200)
+            token = encode_continuation_token([r"C:\Lab"], 1)
+            store.advance_run("s1", output_event(9, has_more=True, continuation_token=token,
+                                                 command=plugin_command(queued[0])), fake_queue)
+            self.assertEqual(len(queued), 2)
+            self.assertEqual(store.get_run(payload["run_id"])["status"], "queued")
+
+    def test_automatic_continuation_reuses_accepted_extended_fields_without_gate(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            queued = []
+
+            def fake_queue(session_ref, request):
+                queued.append(request)
+                return 200, {"ok": True, "session_id": session_ref}
+
+            status, _ = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s1", "documents": [r"C:\Lab"],
+                 "limits": {"max_documents": 16}, "omit_vectors": True},
+                queue=fake_queue,
+            )
+            self.assertEqual(status, 200)
+            _rmm_embeddings_mod._PLUGIN_EXTENDED_FIELDS_SUPPORTED = False
+            token = encode_continuation_token([r"C:\Lab"], 1)
+            store.advance_run("s1", output_event(10, has_more=True, continuation_token=token,
+                                                 command=plugin_command(queued[0])), fake_queue)
+            self.assertEqual(len(queued), 2)
+            payload = json.loads(queued[1]["input"])
+            self.assertEqual(payload["limits"]["max_documents"], 16)
+            self.assertIs(payload["omit_vectors"], True)
+            self.assertEqual(payload["continuation_token"], token)
+
     # -- validate_limits -------------------------------------------------
 
     def test_none_returns_defaults(self):
@@ -680,6 +735,119 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
             self.assertIs(payload["omit_vectors"], True)
             self.assertEqual(payload["documents"], docs)
 
+    def test_api_run_automatically_queues_continuations_and_tracks_status(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            docs = [r"C:\Lab"]
+            queued = []
+
+            def fake_queue(session_ref, request):
+                queued.append((session_ref, request))
+                return 200, {"ok": True, "session_id": session_ref}
+
+            status, payload = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "short", "documents": docs},
+                queue=fake_queue, resolve=lambda ref: "session-full",
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["automatic_continuation"])
+            run_id = payload["run_id"]
+            self.assertEqual(store.get_run(run_id)["status"], "queued")
+            self.assertEqual(queued[0][0], "session-full")
+
+            token = encode_continuation_token(docs, 2)
+            first = output_event(11, has_more=True, continuation_token=token,
+                                 command=plugin_command(queued[0][1]))
+            store.advance_run("session-full", first, fake_queue)
+            self.assertEqual(len(queued), 2)
+            self.assertEqual(json.loads(queued[1][1]["input"])["continuation_token"], token)
+            running = store.get_run(run_id)
+            self.assertEqual(running["status"], "queued")
+            self.assertEqual(running["batch_count"], 1)
+            self.assertEqual(running["event_ids"], [11])
+
+            second = output_event(12, command=plugin_command(queued[1][1]))
+            store.advance_run("session-full", second, fake_queue)
+            completed = store.get_run(run_id)
+            self.assertEqual(completed["status"], "succeeded")
+            self.assertEqual(completed["batch_count"], 2)
+            self.assertEqual(completed["event_ids"], [11, 12])
+            self.assertEqual(completed["document_count"], 4)
+            self.assertEqual(completed["error_count"], 2)
+            self.assertEqual(embedding_api(store, "GET", ["embeddings", "runs", run_id])[1]["run"]["id"], run_id)
+            self.assertEqual(embedding_api(store, "GET", ["embeddings", "runs"])[1]["runs"][0]["id"], run_id)
+
+    def test_api_rejects_parallel_automatic_runs_for_one_session(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            queue = lambda session_ref, request: (200, {"ok": True, "session_id": session_ref})
+            body = {"profile": "strategy", "session_ref": "s1", "documents": [r"C:\Lab"]}
+            self.assertEqual(embedding_api(store, "POST", ["embeddings", "run"], body, queue=queue)[0], 200)
+            status, payload = embedding_api(store, "POST", ["embeddings", "run"], body, queue=queue)
+            self.assertEqual(status, 409)
+            self.assertEqual(payload["error"], "embedding_run_active")
+
+    def test_api_marks_run_failed_when_initial_queue_raises(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+
+            def broken_queue(_session_ref, _request):
+                raise OSError("offline")
+
+            status, payload = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s1", "documents": [r"C:\Lab"]},
+                queue=broken_queue,
+            )
+            self.assertEqual(status, 503)
+            self.assertEqual(payload["error"], "queue_failed")
+            self.assertEqual(store.list_runs()[0]["status"], "failed")
+
+    def test_reopen_interrupts_unfinished_runs_without_replay(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "embeddings.db"
+            store = EmbeddingStore(path)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            queue = lambda session_ref, request: (200, {"ok": True, "session_id": session_ref})
+            status, first = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s1", "documents": [r"C:\Lab"]},
+                queue=queue,
+            )
+            self.assertEqual(status, 200)
+            status, second = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s2", "documents": [r"C:\Other"]},
+                queue=queue,
+            )
+            self.assertEqual(status, 200)
+            with store.lock:
+                store.db.execute("UPDATE embedding_runs SET state='running' WHERE id=?", (second["run_id"],))
+                store.db.commit()
+            store.close()
+
+            reopened = EmbeddingStore(path)
+            self.addCleanup(reopened.close)
+            for run_id in (first["run_id"], second["run_id"]):
+                run = reopened.get_run(run_id)
+                self.assertEqual(run["status"], "interrupted")
+                self.assertIn("restarted", run["error"])
+                self.assertIsNotNone(run["completed_at"])
+
+            replacement_status, _ = embedding_api(
+                reopened, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s1", "documents": [r"C:\Lab"]},
+                queue=queue,
+            )
+            self.assertEqual(replacement_status, 200)
+
     def test_api_run_rejects_bad_omit_vectors(self):
         with tempfile.TemporaryDirectory() as root:
             store = EmbeddingStore(Path(root) / "embeddings.db")
@@ -721,3 +889,5 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
         self.assertIn("max_documents", props["limits"]["properties"])
         self.assertIn("continuation_token", props)
         self.assertIn("omit_vectors", props)
+        runs = next(t["function"] for t in OPENAI_TOOLS if t["function"]["name"] == "embedding_runs")
+        self.assertEqual(runs["parameters"]["properties"]["action"]["enum"], ["list", "get"])

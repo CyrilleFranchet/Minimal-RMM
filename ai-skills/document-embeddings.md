@@ -17,7 +17,8 @@ vector search service.
 
 ## Execute through RMM tools
 
-Use `embedding_profiles`, `run_embeddings`, and `embedding_results` directly.
+Use `embedding_profiles`, `run_embeddings`, `embedding_runs`, and
+`embedding_results` directly.
 RMM `exec_command` / `queue_command` run on the target: do not send operator
 CLI commands or `embeddings` to those tools.
 
@@ -33,15 +34,19 @@ CLI commands or `embeddings` to those tools.
 4. Call `run_embeddings(session_ref=..., profile=..., documents=[...])`.
    Use ordinary path strings in structured arguments; escape backslashes when
    constructing JSON text.
-5. Inspect queue/dispatch/output events. Acceptance is not completion; do not
-   repeat an accepted or uncertain run that may still be processing or copying.
+5. Record the returned `run_id` and poll `embedding_runs(action="get",
+   run_id=...)` or matching session events. The storage owner automatically
+   queues continuation batches; acceptance is not completion, and repeating an
+   accepted or uncertain run may duplicate processing or copies. A storage-owner
+   restart marks unfinished runs `interrupted` without replaying the last batch;
+   inspect retained events before starting replacement work.
 6. Inspect per-document errors and save verified output using
    `embedding_results(action="save", session_ref=..., event_id=...)`.
    Retrieve saved results with `action="list"` or `action="get", name=...`.
 
-There is no reliable run ID: do not assume the next output belongs to the last
-profile. Identify the exact session/event before saving or attributing results.
-Report what was queued, completed, and verified separately.
+The automatic run ID identifies the continuation workflow, while `event_ids`
+identify the retained batch outputs. Use those IDs before saving or attributing
+results. Report what was queued, completed, and verified separately.
 
 ## Ownership and runtime constraints
 
