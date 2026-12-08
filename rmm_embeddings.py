@@ -36,9 +36,10 @@ HARD_CEILINGS = {
 }
 LIMIT_KEYS = tuple(DEFAULT_LIMITS)
 
-# Continuation token encoding: base64url of ``v2\0sha256_hex_prefix\0cursor``.
-# v1 used ``v1\0single_path\0cursor``; v2 uses a SHA-256 hash of all ordered
-# paths, so reordering or changing any path invalidates the token.
+# Continuation token encoding: base64url of ``v2\0sha256_hex_prefix\0cursor``
+# or ``v3\0sha256_hex_prefix\0sequence\0state_id``. v1 used
+# ``v1\0single_path\0cursor``; v2 hashes all ordered paths, and v3 keeps that
+# hash while adding an opaque target-side enumeration checkpoint.
 CONTINUATION_VERSION = "v2"
 
 # Features that require a plugin build containing the matching decoder.
@@ -119,7 +120,7 @@ def encode_continuation_token(paths, cursor):
 
 
 def decode_continuation_token(token):
-    """Decode and validate a continuation token.  Returns ``(path_hash, cursor)``."""
+    """Decode and validate a continuation token. Returns ``(path_hash, progress)``."""
     if not isinstance(token, str) or len(token) > 2048:
         raise EmbeddingError("invalid continuation_token")
     try:
@@ -127,10 +128,20 @@ def decode_continuation_token(token):
         raw = base64.urlsafe_b64decode(padded).decode("utf-8")
     except Exception:
         raise EmbeddingError("invalid continuation_token encoding")
-    parts = raw.split("\0", 2)
-    if len(parts) != 3 or parts[0] not in ("v1", "v2"):
+    parts = raw.split("\0")
+    if len(parts) == 3 and parts[0] in ("v1", "v2"):
+        pass
+    elif len(parts) == 4 and parts[0] == "v3" and re.fullmatch(r"[a-f0-9]{32}", parts[3]):
+        pass
+    else:
         raise EmbeddingError("invalid continuation_token version")
-    return parts[1], int(parts[2])
+    try:
+        progress = int(parts[2])
+    except ValueError as exc:
+        raise EmbeddingError("invalid continuation_token cursor") from exc
+    if progress < 0:
+        raise EmbeddingError("invalid continuation_token cursor")
+    return parts[1], progress
 
 
 def encode(value):
@@ -312,7 +323,7 @@ def result_payload(event):
         text(value["continuation_token"], "continuation_token", 2048)
     rows = value.get("results")
     max_result_rows = HARD_CEILINGS["max_documents"] + 64  # embedded + error rows
-    if not isinstance(rows, list) or not 1 <= len(rows) <= max_result_rows:
+    if not isinstance(rows, list) or not 0 <= len(rows) <= max_result_rows:
         raise EmbeddingError("invalid document results")
     dimension = None
     embedded = 0
@@ -356,7 +367,8 @@ def result_payload(event):
 def compact_embedding_payload(value):
     """Project recognized embedding output for AI tools without changing stored evidence."""
     if isinstance(value, str):
-        if not value.lstrip().startswith("{") or '"results"' not in value or '"embedding"' not in value:
+        if (not value.lstrip().startswith("{") or '"results"' not in value or
+                ('"embedding"' not in value and '"has_more"' not in value)):
             return value
         try:
             result = result_payload({"type": "output", "body": value})

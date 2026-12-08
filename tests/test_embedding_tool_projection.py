@@ -121,6 +121,13 @@ class EmbeddingToolProjectionTests(unittest.TestCase):
         self.assertTrue(summary['has_more'])
         self.assertEqual(summary['continuation_token'], 'djEAQzpcTGFiADMy')
 
+    def test_progress_only_continuation_is_projected(self):
+        original = {'model': 'Xenova/all-MiniLM-L6-v2', 'revision': 'a' * 40,
+                    'results': [], 'has_more': True, 'continuation_token': 'djMAaGFzaAAxAHN0YXRl'}
+        summary = json.loads(compact_embedding_payload(json.dumps(original)))
+        self.assertEqual(summary['document_count'], 0)
+        self.assertTrue(summary['has_more'])
+
     def test_no_continuation_fields_when_absent(self):
         original = output(False)
         summary = compact_embedding_payload(original)

@@ -8,6 +8,12 @@
   continuation token when a batch runs long, and turns a single document that
   consumes the whole budget into an isolated row error instead of losing the
   entire plugin result.
+- Slow directory enumeration now has its own resumable v3 checkpoint. New runs
+  persist the walk stack and deduplication state in the target temp directory,
+  can return an empty progress-only continuation batch before the first file is
+  found, and turn one filesystem operation that stalls across two scan slices
+  into a per-path error instead of letting the agent kill the plugin at ten
+  minutes.
 - Normalized one-shot plugin deadline errors across the normal child and
   CreateProcessWithLogonW fallback paths, so make-token sessions no longer
   leak the raw `context deadline exceeded` string.

@@ -563,6 +563,12 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
         self.assertEqual(path_hash, _hash_document_paths(paths))
         self.assertEqual(cursor, 0)
 
+    def test_decodes_resumable_v3_token_progress(self):
+        import base64
+        payload = "v3\0deadbeefdeadbeef\0" + "7\0" + "a" * 32
+        token = base64.urlsafe_b64encode(payload.encode()).rstrip(b"=").decode()
+        self.assertEqual(decode_continuation_token(token), ("deadbeefdeadbeef", 7))
+
     def test_rejects_invalid_token(self):
         for bad in (None, 123, "", "x" * 2049, "!!!"):
             with self.subTest(value=bad):
@@ -648,6 +654,23 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
         result = result_payload(output_event())
         self.assertNotIn("has_more", result)
         self.assertNotIn("continuation_token", result)
+
+    def test_result_accepts_progress_only_continuation_batch(self):
+        import base64
+        payload = "v3\0deadbeefdeadbeef\0" + "1\0" + "a" * 32
+        token = base64.urlsafe_b64encode(payload.encode()).rstrip(b"=").decode()
+        event = output_event(has_more=True, continuation_token=token)
+        data = json.loads(event["body"])
+        data["results"] = []
+        event["body"] = json.dumps(data)
+        self.assertEqual(result_payload(event)["results"], [])
+
+    def test_result_accepts_empty_terminal_deduplication_batch(self):
+        event = output_event()
+        data = json.loads(event["body"])
+        data["results"] = []
+        event["body"] = json.dumps(data)
+        self.assertEqual(result_payload(event)["results"], [])
 
     def test_result_rejects_bad_has_more(self):
         event = output_event()
@@ -779,6 +802,38 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
             self.assertEqual(completed["error_count"], 2)
             self.assertEqual(embedding_api(store, "GET", ["embeddings", "runs", run_id])[1]["run"]["id"], run_id)
             self.assertEqual(embedding_api(store, "GET", ["embeddings", "runs"])[1]["runs"][0]["id"], run_id)
+
+    def test_api_run_queues_progress_only_v3_continuation(self):
+        import base64
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            docs = [r"C:\Lab"]
+            queued = []
+
+            def fake_queue(session_ref, request):
+                queued.append((session_ref, request))
+                return 200, {"ok": True, "session_id": session_ref}
+
+            status, payload = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "short", "documents": docs},
+                queue=fake_queue, resolve=lambda ref: "session-full",
+            )
+            self.assertEqual(status, 200)
+            token_payload = "v3\0deadbeefdeadbeef\0" + "1\0" + "a" * 32
+            token = base64.urlsafe_b64encode(token_payload.encode()).rstrip(b"=").decode()
+            first = output_event(11, has_more=True, continuation_token=token,
+                                 command=plugin_command(queued[0][1]))
+            data = json.loads(first["body"])
+            data["results"] = []
+            first["body"] = json.dumps(data)
+            store.advance_run("session-full", first, fake_queue)
+            running = store.get_run(payload["run_id"])
+            self.assertEqual(len(queued), 2)
+            self.assertEqual(running["status"], "queued")
+            self.assertEqual(running["document_count"], 0)
 
     def test_api_rejects_parallel_automatic_runs_for_one_session(self):
         with tempfile.TemporaryDirectory() as root:
