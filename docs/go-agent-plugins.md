@@ -215,6 +215,10 @@ used after a make-token identity cannot launch through CreateProcessAsUser.
 This keeps operator results consistent instead of leaking Go's raw
 `context deadline exceeded` error from only that fallback path.
 `pluginRunError` owns this normalization for both child hosts.
+For non-timeout failures on that fallback path, `pluginRunErrorWithOutput`
+retains a bounded copy of the child's merged stdout/stderr so operator results
+name the underlying plugin or PowerShell failure instead of only the process
+exit code.
 
 Test plugins in the lab before queuing them against live sessions.
 
@@ -297,6 +301,7 @@ New Go functions in `agent-go/`:
 | `createPluginDirectory` | `plugin_library_windows.go` | Atomically create a random staging directory with a protected DACL |
 | `runWindowsPluginChild` | `plugin_library_windows.go` | Load a staged DLL through Windows, resolve its export, and return output |
 | `runWindowsPluginChild` (stub) | `platform_other.go` | Reject the child mode on other operating systems |
+| `pluginRunErrorWithOutput` | `plugin_run.go` | Normalize fallback child failures while retaining bounded diagnostic output |
 | `pluginTestHost` / `assertPluginCleanup` | `pe_loader_windows_test.go` | Exercise authenticated parent/child execution and verify staging cleanup |
 | `pluginMarkerFixture` / `TestPluginLoaderMarker` / `FuzzPluginLoaderMarker` | `plugin_format_test.go` | Build inert PE metadata and validate marker parsing against malformed inputs |
 | `Initializer` / `RMMRequiresWindowsLoader` / `Run` | `testdata/msvc_plugin.cpp` | Native fixture constructor, marker, and lifecycle test dispatch |

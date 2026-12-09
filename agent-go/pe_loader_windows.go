@@ -33,18 +33,17 @@ import (
 )
 
 const (
-	pageReadOnly           = 0x02
-	pageReadWrite          = 0x04
-	pageExecuteRead        = 0x20
-	pageExecuteReadWrite   = 0x40
-	sectionPageSize        = 0x1000
-	memCommit              = 0x1000
-	memReserve             = 0x2000
-	memRelease             = 0x8000
-	pluginOutputBytes      = 16 * 1024 * 1024
-	pluginErrorDetailBytes = 4096
-	imageScnMemExecute     = 0x20000000
-	imageScnMemWrite       = 0x80000000
+	pageReadOnly         = 0x02
+	pageReadWrite        = 0x04
+	pageExecuteRead      = 0x20
+	pageExecuteReadWrite = 0x40
+	sectionPageSize      = 0x1000
+	memCommit            = 0x1000
+	memReserve           = 0x2000
+	memRelease           = 0x8000
+	pluginOutputBytes    = 16 * 1024 * 1024
+	imageScnMemExecute   = 0x20000000
+	imageScnMemWrite     = 0x80000000
 )
 
 var (
@@ -140,11 +139,11 @@ func loadPluginPEContext(ctx context.Context, client *http.Client, cfg *config, 
 				}
 				args = []string{os.Args[0], "--plugin-library-child", exportName, stagedPath}
 				result, runErr := runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds)
-				return result, pluginRunError(ctx, runErr)
+				return result, pluginRunErrorWithOutput(ctx, runErr, result)
 			}
 			args = []string{os.Args[0], "--plugin-child", exportName}
 			result, runErr := runPluginWithLogonW(ctx, args, framePluginForChild(data, input), &creds)
-			return result, pluginRunError(ctx, runErr)
+			return result, pluginRunErrorWithOutput(ctx, runErr, result)
 		}
 		if ctx.Err() != nil {
 			return "", pluginRunError(ctx, err)

@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-12-09 — Preserve plugin fallback diagnostics
+
+- The CreateProcessWithLogonW one-shot plugin fallback now keeps a bounded copy
+  of child stdout/stderr on non-timeout failures instead of collapsing every
+  failure into `process exited with code N`. Timeout normalization remains
+  `plugin timed out after 10m0s`, so operator surfaces can distinguish a real
+  plugin/PowerShell failure from the parent work deadline without leaking an
+  unbounded child transcript.
+
 ## 2026-12-09 — Bound stalled embedding document reads
 
 - The autonomous embeddings DLL now bounds document snapshot open/stat/read

@@ -85,7 +85,7 @@ func loadPluginPEPowershellHostContext(ctx context.Context, client *http.Client,
 			creds, _ := logonCredsFromError(err)
 			args := pluginLogonPowerShellArgs(executable)
 			result, runErr := runPluginWithLogonW(ctx, args, cmd.Stdin, &creds, "RMM_PLUGIN_HOST_SCRIPT="+script)
-			return result, pluginRunError(ctx, runErr)
+			return result, pluginRunErrorWithOutput(ctx, runErr, result)
 		}
 		if ctx.Err() != nil {
 			return "", pluginRunError(ctx, err)
@@ -138,7 +138,7 @@ func loadPluginPEPowershellLibraryHost(ctx context.Context, data []byte, exportN
 			}
 			args := pluginLogonPowerShellArgs(executable)
 			result, runErr := runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds, "RMM_PLUGIN_HOST_SCRIPT="+script)
-			return result, pluginRunError(ctx, runErr)
+			return result, pluginRunErrorWithOutput(ctx, runErr, result)
 		}
 		if ctx.Err() != nil {
 			return "", pluginRunError(ctx, err)
