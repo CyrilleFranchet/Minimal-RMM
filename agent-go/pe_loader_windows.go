@@ -73,9 +73,13 @@ func loadPluginPE(client *http.Client, cfg *config, url, exportName, input strin
 	if memoryHosted() {
 		return loadPluginPEPowershellHost(client, cfg, url, exportName, input)
 	}
-	ctx, cancel := context.WithTimeout(agentContext, pluginRunTimeout)
+	prepared, err := prepareOneShotPluginPE(client, cfg, url, exportName, input)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := newPluginRunContext(agentContext)
 	defer cancel()
-	return loadPluginPEContext(ctx, client, cfg, url, exportName, input)
+	return runPreparedPluginPEContext(ctx, prepared, exportName, input)
 }
 
 // loadPluginPEContext is the persistent form used by channel plugins. The
@@ -88,34 +92,93 @@ func loadPluginPEContext(ctx context.Context, client *http.Client, cfg *config, 
 	if memoryHosted() {
 		return loadPluginPEPowershellHostContext(ctx, client, cfg, url, exportName, input)
 	}
-	if runtime.GOARCH != "amd64" {
-		return "", errors.New("PE plugins require the windows/amd64 agent build")
-	}
-	data, err := requestContext(ctx, client, cfg, http.MethodGet, url, values(cfg), nil)
-	if err != nil {
-		return "", fmt.Errorf("plugin download failed: %w", err)
-	}
-	if len(data) == 0 || len(data) > 512*1024*1024 || len(input) > 4096 || !pluginExportPattern.MatchString(exportName) {
-		return "", errors.New("invalid plugin size, input size, or export name")
-	}
-	useWindowsLoader, err := pluginRequiresWindowsLoader(data)
+	prepared, err := preparePluginPE(ctx, client, cfg, url, exportName, input)
 	if err != nil {
 		return "", err
 	}
+	return runPreparedPluginPEContext(ctx, prepared, exportName, input)
+}
+
+// preparedPluginPE owns validated plugin bytes and any private staged DLL path
+// until one child execution consumes it.
+type preparedPluginPE struct {
+	data             []byte
+	useWindowsLoader bool
+	stagedPath       string
+	cleanup          func() error
+}
+
+// cleanupStaging releases the private staged DLL at most once.
+func (p *preparedPluginPE) cleanupStaging() error {
+	if p == nil || p.cleanup == nil {
+		return nil
+	}
+	cleanup := p.cleanup
+	p.cleanup = nil
+	return cleanup()
+}
+
+// preparePluginPE fetches, validates, and stages one DLL before child
+// execution. The one-shot caller gives this phase its own timeout so a large
+// authenticated download cannot consume the later child execution budget.
+func preparePluginPE(ctx context.Context, client *http.Client, cfg *config, url, exportName, input string) (*preparedPluginPE, error) {
+	if runtime.GOARCH != "amd64" {
+		return nil, errors.New("PE plugins require the windows/amd64 agent build")
+	}
+	data, err := requestContext(ctx, client, cfg, http.MethodGet, url, values(cfg), nil)
+	if err != nil {
+		return nil, fmt.Errorf("plugin download failed: %w", err)
+	}
+	if len(data) == 0 || len(data) > 512*1024*1024 || len(input) > 4096 || !pluginExportPattern.MatchString(exportName) {
+		return nil, errors.New("invalid plugin size, input size, or export name")
+	}
+	useWindowsLoader, err := pluginRequiresWindowsLoader(data)
+	if err != nil {
+		return nil, err
+	}
+	prepared := &preparedPluginPE{data: data, useWindowsLoader: useWindowsLoader}
+	if !useWindowsLoader {
+		return prepared, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path, cleanup, err := stageWindowsPlugin(data)
+	if err != nil {
+		return nil, err
+	}
+	prepared.stagedPath = path
+	prepared.cleanup = cleanup
+	return prepared, nil
+}
+
+// prepareOneShotPluginPE gives one-shot download, validation, and staging
+// their own bounded phase and releases that timer before the child execution
+// deadline starts.
+func prepareOneShotPluginPE(client *http.Client, cfg *config, url, exportName, input string) (*preparedPluginPE, error) {
+	ctx, cancel := newPluginPreparationContext(agentContext)
+	defer cancel()
+	prepared, err := preparePluginPE(ctx, client, cfg, url, exportName, input)
+	if err != nil {
+		return nil, pluginPreparationError(ctx, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(pluginPreparationError(ctx, err), prepared.cleanupStaging())
+	}
+	return prepared, nil
+}
+
+// runPreparedPluginPEContext runs a previously prepared DLL under the
+// caller-owned execution context.
+func runPreparedPluginPEContext(ctx context.Context, prepared *preparedPluginPE, exportName, input string) (result string, resultErr error) {
+	defer func() { resultErr = errors.Join(resultErr, prepared.cleanupStaging()) }()
 	var cmd *exec.Cmd
-	var stagedPath string
-	if useWindowsLoader {
-		path, cleanup, err := stageWindowsPlugin(data)
-		if err != nil {
-			return "", err
-		}
-		stagedPath = path
-		defer func() { resultErr = errors.Join(resultErr, cleanup()) }()
-		cmd = exec.CommandContext(ctx, os.Args[0], "--plugin-library-child", exportName, path)
+	if prepared.useWindowsLoader {
+		cmd = exec.CommandContext(ctx, os.Args[0], "--plugin-library-child", exportName, prepared.stagedPath)
 		cmd.Stdin = strings.NewReader(input)
 	} else {
 		cmd = exec.CommandContext(ctx, os.Args[0], "--plugin-child", exportName)
-		cmd.Stdin = framePluginForChild(data, input)
+		cmd.Stdin = framePluginForChild(prepared.data, input)
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.WaitDelay = 2 * time.Second
@@ -128,21 +191,21 @@ func loadPluginPEContext(ctx context.Context, client *http.Client, cfg *config, 
 			// were snapshotted atomically with the LUID check.
 			creds, _ := logonCredsFromError(err)
 			var args []string
-			if useWindowsLoader {
+			if prepared.useWindowsLoader {
 				// Grant the logon identity read access to the staged DLL.
 				identity := creds.user
 				if creds.domain != "" {
 					identity = creds.domain + `\` + creds.user
 				}
-				if icaclsErr := exec.Command("icacls", stagedPath, "/grant", identity+":R").Run(); icaclsErr != nil {
+				if icaclsErr := exec.Command("icacls", prepared.stagedPath, "/grant", identity+":R").Run(); icaclsErr != nil {
 					return "", fmt.Errorf("grant plugin read access to %s: %w", identity, icaclsErr)
 				}
-				args = []string{os.Args[0], "--plugin-library-child", exportName, stagedPath}
+				args = []string{os.Args[0], "--plugin-library-child", exportName, prepared.stagedPath}
 				result, runErr := runPluginWithLogonW(ctx, args, strings.NewReader(input), &creds)
 				return result, pluginRunErrorWithOutput(ctx, runErr, result)
 			}
 			args = []string{os.Args[0], "--plugin-child", exportName}
-			result, runErr := runPluginWithLogonW(ctx, args, framePluginForChild(data, input), &creds)
+			result, runErr := runPluginWithLogonW(ctx, args, framePluginForChild(prepared.data, input), &creds)
 			return result, pluginRunErrorWithOutput(ctx, runErr, result)
 		}
 		if ctx.Err() != nil {

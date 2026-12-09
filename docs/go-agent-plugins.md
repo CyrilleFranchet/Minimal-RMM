@@ -29,7 +29,11 @@ agent-go: execute() dispatch  ──  generic plugin handler
 ```
 
 One-shot plugin images are downloaded and started per command. The parent does
-not cache the DLL or load it into its own address space.
+not cache the DLL or load it into its own address space. Download, PE marker
+inspection, and any private staging write run in a separate two-minute
+preparation phase; the ten-minute child execution deadline starts only after
+that phase succeeds, so a large DLL transfer cannot spend the plugin's runtime
+budget before `Run` begins.
 
 ## Plugin-owned commands
 
@@ -206,15 +210,18 @@ clang -shared -o hello.dll plugin.c
 | Exceptions / TLS / CFG | Use the Windows-loader marker for MSVC C++ exceptions, static TLS, or runtime worker threads; the manual mapper does not provide these guarantees |
 | Dependencies | Marked DLLs must depend only on Windows system DLLs; unmarked imports retain the existing `LoadLibraryA` resolution |
 | Isolation | A crashing plugin terminates only the child runner; the beacon process remains alive |
-| Blocking | One-shot plugins can occupy the command cycle for up to ten minutes; the persistent pivot runs in a separate child and does not block beacon polling |
+| Blocking | One-shot plugins can occupy the command cycle for up to two minutes of preparation plus ten minutes of child execution; the persistent pivot runs in a separate child and does not block beacon polling |
 | .NET | Managed assemblies are out of scope; build AOT native binaries instead |
 
-Every one-shot child launch path reports an expired parent deadline as
+Every one-shot child launch path reports an expired child deadline as
 `plugin timed out after 10m0s`, including the CreateProcessWithLogonW fallback
 used after a make-token identity cannot launch through CreateProcessAsUser.
-This keeps operator results consistent instead of leaking Go's raw
-`context deadline exceeded` error from only that fallback path.
-`pluginRunError` owns this normalization for both child hosts.
+Before that child deadline starts, authenticated download, PE inspection, and
+private staging have their own two-minute preparation deadline and report
+`plugin preparation timed out after 2m0s` when it expires. This keeps operator
+results consistent instead of leaking Go's raw `context deadline exceeded`
+error from only one phase or fallback path. `pluginRunError` and
+`pluginPreparationError` own that normalization for both child hosts.
 For non-timeout failures on that fallback path, `pluginRunErrorWithOutput`
 retains a bounded copy of the child's merged stdout/stderr so operator results
 name the underlying plugin or PowerShell failure instead of only the process
@@ -291,8 +298,14 @@ New Go functions in `agent-go/`:
 
 | Function | File | Role |
 |----------|------|------|
-| `loadPluginPE` | `pe_loader_windows.go` | Fetch, stage, run, and clean up a plugin child |
+| `loadPluginPE` | `pe_loader_windows.go` | Prepare a one-shot DLL, then run and clean up its child under a fresh execution deadline |
 | `loadPluginPEContext` | `pe_loader_windows.go` | Run a plugin child with caller-owned cancellation |
+| `preparedPluginPE` / `cleanupStaging` | `pe_loader_windows.go` | Own validated bytes and private staged-file cleanup until one child execution finishes |
+| `preparePluginPE` | `pe_loader_windows.go` | Fetch, validate, and stage a DLL before child execution |
+| `prepareOneShotPluginPE` | `pe_loader_windows.go` | Bound one-shot preparation and release its timer before child execution starts |
+| `runPreparedPluginPEContext` | `pe_loader_windows.go` | Run a prepared DLL through the on-disk child host |
+| `runPreparedPluginPEPowershellHostContext` | `plugin_powershell_host_windows.go` | Run a prepared DLL through the memory-hosted PowerShell child |
+| `runPreparedPluginPEPowershellLibraryHost` | `plugin_powershell_host_windows.go` | Run a prepared Windows-loader DLL through the PowerShell library host |
 | `runPluginChild` | `pe_loader_windows.go` | Run an unmarked DLL with the existing manual mapper |
 | `invokePluginExport` | `pe_loader_windows.go` | Invoke the shared bounded input/output ABI |
 | `pluginRequiresWindowsLoader` | `plugin_format.go` | Inspect the PE export marker without executing DLL code |
@@ -301,6 +314,8 @@ New Go functions in `agent-go/`:
 | `createPluginDirectory` | `plugin_library_windows.go` | Atomically create a random staging directory with a protected DACL |
 | `runWindowsPluginChild` | `plugin_library_windows.go` | Load a staged DLL through Windows, resolve its export, and return output |
 | `runWindowsPluginChild` (stub) | `platform_other.go` | Reject the child mode on other operating systems |
+| `newPluginPreparationContext` / `newPluginRunContext` | `plugin_run.go` | Create independent one-shot preparation and child execution deadlines |
+| `pluginPreparationError` | `plugin_run.go` | Normalize one-shot preparation cancellation and timeout failures |
 | `pluginRunErrorWithOutput` | `plugin_run.go` | Normalize fallback child failures while retaining bounded diagnostic output |
 | `pluginTestHost` / `assertPluginCleanup` | `pe_loader_windows_test.go` | Exercise authenticated parent/child execution and verify staging cleanup |
 | `pluginMarkerFixture` / `TestPluginLoaderMarker` / `FuzzPluginLoaderMarker` | `plugin_format_test.go` | Build inert PE metadata and validate marker parsing against malformed inputs |

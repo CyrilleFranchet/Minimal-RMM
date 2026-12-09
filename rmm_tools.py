@@ -104,7 +104,7 @@ def tool_run_embeddings(client, session_ref, profile, documents, limits=None,
 
 
 def tool_embedding_runs(client, action="list", run_id=""):
-    """Read automatic embedding run state without replaying work."""
+    """Read automatic embedding run state and latest resumable progress without replaying work."""
     code, data = client.embedding_runs(action, run_id)
     return _json_result({"ok": code == 200, "status": code, "data": data})
 
@@ -2384,7 +2384,7 @@ OPENAI_TOOLS.extend(
                               'required': ['session_ref', 'profile', 'documents']}}},
  {'type': 'function',
   'function': {'name': 'embedding_runs',
-               'description': 'List or read automatic embedding run state. A succeeded run has consumed every plugin continuation token; an interrupted run was not replayed after storage-owner restart. event_ids identify the batch outputs retained in session history.',
+               'description': 'List or read automatic embedding run state. A succeeded run has consumed every plugin continuation token; an interrupted run was not replayed after storage-owner restart. event_ids identify retained batch outputs, while progress reports the latest phase and cumulative enumerated, processed, and copied file counts.',
                'parameters': {'type': 'object',
                               'properties': {'action': {'type': 'string',
                                                         'enum': ['list', 'get']},

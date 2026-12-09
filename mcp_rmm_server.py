@@ -185,7 +185,7 @@ def run_embeddings(session_ref: str, profile: str, documents: list[str],
 
 @mcp.tool()
 def embedding_runs(action: str = "list", run_id: str = "") -> str:
-    """List or read automatic embedding run state. Succeeded runs consumed all continuation batches; interrupted runs were not replayed after storage-owner restart. event_ids identify retained output events."""
+    """List or read automatic embedding run state. Succeeded runs consumed all continuation batches; interrupted runs were not replayed after storage-owner restart. event_ids identify retained output events, and progress reports the latest phase plus cumulative enumerated, processed, and copied file counts."""
     return tool_embedding_runs(_client(), action, run_id)
 
 

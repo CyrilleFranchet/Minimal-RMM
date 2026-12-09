@@ -6,6 +6,8 @@
   let eventCursor = 0;
   let labelRows = [];
   let labelSerial = 0;
+  let activeRunID = "";
+  let runPollTimer = null;
   const modelFields = ["repo", "revision", "onnx_file", "tokenizer_file", "sha256", "input_names", "output_name", "pooling"];
   const limitFields = ["max_file_bytes", "max_docx_xml_bytes", "max_tokens_per_document", "max_documents", "max_depth"];
   let defaultProfile = null;
@@ -22,6 +24,45 @@
     });
     if (result.status !== 200) throw new Error(result.data?.error || `HTTP ${result.status}`);
     return result.data;
+  }
+
+  function stopRunPolling() {
+    activeRunID = "";
+    if (runPollTimer !== null) {
+      clearTimeout(runPollTimer);
+      runPollTimer = null;
+    }
+  }
+
+  function formatRunStatus(run) {
+    const progress = run.progress || {};
+    const parts = [`Automatic run ${run.id} ${run.status}`];
+    if (progress.phase) parts.push(`phase ${progress.phase}`);
+    if (Number.isInteger(progress.enumerated_files)) parts.push(`${progress.enumerated_files} enumerated`);
+    if (Number.isInteger(progress.processed_files)) parts.push(`${progress.processed_files} processed`);
+    if (Number.isInteger(run.copied_count)) parts.push(`${run.copied_count} copied`);
+    if (Number.isInteger(run.error_count) && run.error_count > 0) parts.push(`${run.error_count} errors`);
+    if (Number.isInteger(run.batch_count)) parts.push(`${run.batch_count} batches`);
+    return `${parts.join(" · ")}.`;
+  }
+
+  async function pollRun(runID) {
+    if (!runID || activeRunID !== runID) return;
+    try {
+      const { run } = await request(`runs/${encodeURIComponent(runID)}`);
+      if (activeRunID !== runID) return;
+      $("run-status").textContent = formatRunStatus(run);
+      $("run-status").classList.toggle("error", run.status === "failed" || run.status === "interrupted");
+      if (["succeeded", "failed", "interrupted"].includes(run.status)) {
+        stopRunPolling();
+        return;
+      }
+    } catch (error) {
+      if (activeRunID !== runID) return;
+      $("run-status").textContent = `Run status unavailable: ${error.message}`;
+      $("run-status").classList.toggle("error", true);
+    }
+    runPollTimer = setTimeout(() => pollRun(runID), 5000);
   }
 
   function modelFromForm() {
@@ -277,7 +318,10 @@
       message("Profiles and saved results persist in the active server or workspace database.");
       updateSummary();
     });
-    $("close").addEventListener("click", () => $("dialog").close());
+    $("close").addEventListener("click", () => {
+      stopRunPolling();
+      $("dialog").close();
+    });
     $("profiles").addEventListener("change", () => {
       const profile = profiles.find((p) => p.name === $("profiles").value);
       fillForm(profile?.config || defaultProfile, profile?.name || "");
@@ -327,6 +371,11 @@
       let status = `${runLabel} started for ${data.session_id}. Inspect its output events below.`;
       $("run-status").textContent = status;
       message(status);
+      stopRunPolling();
+      if (data.run_id) {
+        activeRunID = data.run_id;
+        await pollRun(data.run_id);
+      }
     });
     bind("save-result", async () => {
       await request("results", "POST", { session_ref: $("session").value.trim(), event_id: Number($("event").value) });

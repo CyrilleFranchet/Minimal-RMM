@@ -1,5 +1,31 @@
 # Progress Log
 
+## 2026-12-09 — Poll autonomous embedding progress between short slices
+
+- The autonomous embeddings DLL now uses one-minute active scan and processing
+  slices instead of keeping a child silent until the outer nine-minute work
+  budget. Current control planes opt into cumulative v3
+  progress reporting through the extended-plugin gate, so a newer DLL keeps
+  the older response shape when paired with an older control plane. Repeated
+  slow reads or embeddings still become isolated per-document errors instead
+  of looping.
+- Automatic run records now retain the latest validated `progress` object
+  alongside their existing batch, result, error, and copy counts, reject
+  regressing native snapshots, and derive conservative counts for older plugin
+  output. WebUI polls the run record after submission; CLI and MCP callers
+  continue to use `embedding_runs` for the same status.
+
+## 2026-12-09 — Start one-shot plugin deadlines after preparation
+
+- One-shot PE plugin execution now has a separate two-minute preparation phase
+  for authenticated DLL download, PE marker inspection, and private staging.
+  The ten-minute child execution deadline begins only after that phase
+  succeeds, so large plugin transfers and staging writes do not consume the
+  runtime budget that resumable plugins reserve for their own work and cleanup.
+- Preparation timeouts now report `plugin preparation timed out after 2m0s`
+  instead of collapsing into a child timeout or a raw context error. Persistent
+  pivot plugins keep their existing caller-owned cancellation contract.
+
 ## 2026-12-09 — Preserve plugin fallback diagnostics
 
 - The CreateProcessWithLogonW one-shot plugin fallback now keeps a bounded copy

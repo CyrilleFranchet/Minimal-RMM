@@ -117,9 +117,12 @@ class EmbeddingToolProjectionTests(unittest.TestCase):
         original = output(False)
         original['has_more'] = True
         original['continuation_token'] = 'djEAQzpcTGFiADMy'
+        original['progress'] = {'phase': 'embedding', 'enumerated_files': 3, 'processed_files': 2,
+                                'copied_files': 0, 'current_path': r'C:\Lab\next.txt'}
         summary = compact_embedding_payload(original)
         self.assertTrue(summary['has_more'])
         self.assertEqual(summary['continuation_token'], 'djEAQzpcTGFiADMy')
+        self.assertEqual(summary['progress']['processed_files'], 2)
 
     def test_progress_only_continuation_is_projected(self):
         original = {'model': 'Xenova/all-MiniLM-L6-v2', 'revision': 'a' * 40,

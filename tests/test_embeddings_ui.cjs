@@ -53,10 +53,14 @@ async function fixture(records = new Map(), savedResults = [], setupOptions = {}
     if (url === '/embeddings/results') return { status: 200, data: { results: savedResults } };
     if (url.startsWith('/embeddings/results/')) return { status: 200, data: { record: savedResults.find((r) => r.name === url.split('/').pop()) } };
     if (url === '/embeddings/run') return setupOptions.runResponse || { status: 200, data: { session_id: 'fixture-session' } };
+    if (url.startsWith('/embeddings/runs/')) return { status: 200, data: { run: setupOptions.runStatus || {
+      id: url.split('/').pop(), status: 'succeeded', batch_count: 2, copied_count: 3, error_count: 0,
+      progress: { phase: 'complete', enumerated_files: 5, processed_files: 5, copied_files: 3 },
+    } } };
     throw new Error(`Unexpected URL ${url}`);
   };
   vm.runInNewContext(fs.readFileSync(path.join(root, 'web/embeddings.js'), 'utf8'), {
-    document, window: { rmmApi: request, rmmState: { selectedId: setupOptions.selectedSession || '' }, confirm: () => true }, console, setTimeout,
+    document, window: { rmmApi: request, rmmState: { selectedId: setupOptions.selectedSession || '' }, confirm: () => true }, console, setTimeout, clearTimeout,
     Option: class extends Element { constructor(label, value) { super(); this.textContent = label; this.value = value; } },
     Blob, URL: class extends URL {
       static createObjectURL(blob) { const url = `blob:fixture-${blobs.size}`; blobs.set(url, blob); return url; }
@@ -109,6 +113,20 @@ test('event browsing advances past 1000 unrelated events and saves the explicit 
   ui.get('event').value = '1001'; await ui.click('save-result');
   const save = ui.calls.find((c) => c.url === '/embeddings/results' && c.method === 'POST');
   assert.deepEqual(save.body, { session_ref: 'fixture-session', event_id: 1001 });
+});
+
+test('automatic runs poll retained progress and copied counts', async () => {
+  const ui = await fixture(new Map(), [], {
+    runResponse: { status: 200, data: { session_id: 'fixture-session', run_id: 'run-1' } },
+  });
+  ui.get('name').value = 'strategy'; await ui.click('save');
+  ui.get('profiles').value = 'strategy'; await ui.change('profiles');
+  ui.get('session').value = 'fixture-session'; ui.get('documents').value = 'C:\\Lab';
+  await ui.click('run');
+  assert.ok(ui.calls.some((call) => call.url === '/embeddings/runs/run-1'));
+  assert.match(ui.get('run-status').textContent, /run-1 succeeded/);
+  assert.match(ui.get('run-status').textContent, /5 processed/);
+  assert.match(ui.get('run-status').textContent, /3 copied/);
 });
 
 test('incomplete label rows report an error and release the busy button', async () => {

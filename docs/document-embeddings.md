@@ -26,9 +26,12 @@ reject the new request fields.
 
 After installing a DLL built from the current source, set
 `RMM_PLUGIN_EXTENDED_EMBEDDINGS=1` on the storage-owner service when using
-explicit `limits`, `omit_vectors`, or a manually supplied recovery token.
-Automatic follow-up batches do not require that switch once the DLL itself has
-returned a continuation token, because that output proves continuation support.
+explicit `limits`, `omit_vectors`, a manually supplied recovery token, or
+plugin-native progress reporting. Automatic follow-up batches do not require
+that switch once the DLL itself has returned a continuation token, because that
+output proves continuation support; the initial progress opt-in still uses the
+switch so a newer DLL does not break an older control plane with an unknown
+response field.
 
 Before queuing work, the workspace embeddings API now checks the central
 plugin catalog under the current workspace identity. The exact installed name
@@ -215,16 +218,21 @@ CLI flags: `--max-file-bytes`, `--max-docx-xml-bytes`, `--max-tokens-per-documen
 
 When a directory contains more files than one batch allows, when a slow share
 needs more enumeration or document-read time, or when the autonomous DLL
-reaches its nine-minute work budget inside the agent's ten-minute one-shot
-plugin timeout, the plugin may return `has_more: true` and a
+reaches a one-minute scan or processing slice inside the agent's ten-minute
+child execution timeout, the plugin may return `has_more: true` and a
 `continuation_token` in the result. A progress-only scan/read batch can contain
-an empty `results` list. The storage owner treats that token as an internal
-transport detail:
+an empty `results` list. With a current DLL and
+`RMM_PLUGIN_EXTENDED_EMBEDDINGS=1`, the control plane opts into cumulative
+plugin-native `progress` with `phase`, `enumerated_files`, `processed_files`,
+`copied_files`, and an optional `current_path`. Without that opt-in the run
+ledger still derives completed-row and copy counts between batches, but it does
+not claim target-side enumeration detail. The storage owner treats the token as
+an internal transport detail:
 `POST /api/v1/embeddings/run` creates an automatic run record, watches the
 matching plugin output event, and queues the next batch with the same ordered
 document list until the plugin stops returning `has_more`.
 
-A single document that consumes the full work budget is returned as a
+A single document that consumes repeated active work slices is returned as a
 per-document error so continuation advances instead of repeating the same
 timeout forever. A filesystem operation that stalls across two enumeration or
 document-read slices becomes a per-path error so later requested paths can
@@ -244,14 +252,27 @@ python rmm_cli.py embeddings runs get RUN_ID
 
 The initial run response includes `run_id` and `automatic_continuation: true`.
 Run status includes retained batch `event_ids`, `batch_count`, document/error/
-copy counts, and terminal `succeeded`, `failed`, or `interrupted` state. Batch
-output events remain in session history as evidence; the run ledger does not
-duplicate their vectors. If the storage-owner service restarts while a run is
-queued or running, it marks that run `interrupted` and does not replay the last
-command because its final side effects are uncertain. Inspect retained events
-before starting replacement work. The WebUI starts the automatic run directly.
-MCP exposes `embedding_runs`; the lower-level `continuation_token` field remains
+copy counts, the latest cumulative `progress` object, and terminal `succeeded`,
+`failed`, or `interrupted` state. Batch output events remain in session history
+as evidence; the run ledger does not duplicate their vectors. If the
+storage-owner service restarts while a run is queued or running, it marks that
+run `interrupted` and does not replay the last command because its final side
+effects are uncertain. Inspect retained events before starting replacement
+work. The WebUI polls the run record after submission; CLI and MCP callers can
+poll `embedding_runs`. The lower-level `continuation_token` field remains
 available only for recovery and backwards compatibility.
+
+For plugin-native snapshots, `progress.enumerated_files` counts unique file candidates discovered so far.
+`progress.processed_files` counts file candidates consumed by embedding work,
+including per-file read or embedding errors but not directory inspection error
+rows. `progress.copied_files` counts successful local copy operations and is
+also reflected in the run's top-level `copied_count`.
+
+The agent gives one-shot DLL download, PE inspection, and private staging a
+separate bounded preparation phase before the ten-minute child execution
+timeout starts. This matters for the large autonomous DLL: transfer and
+staging time no longer consume the plugin's nine-minute continuation budget
+before `Run` begins.
 
 ### Omit vectors
 
@@ -382,7 +403,7 @@ AI/MCP output now omits embedding vectors whether copying is enabled or not.
 `compact_embedding_payload` recognizes validated plugin output and produces
 a separate tool-facing projection. It retains model/revision, document paths,
 classification labels and cosine scores, copy paths, errors, and continuation
-fields (`has_more`, `continuation_token`) when present. Successful
+fields (`has_more`, `continuation_token`) and `progress` when present. Successful
 rows include `embedding_dimensions`; the result includes `vectors_omitted`,
 `document_count`, `error_count`, and `copied_count`.
 `document_count` counts returned result rows, including enumeration/error rows;
@@ -437,7 +458,7 @@ established by the service, never by a `user_id` or namespace in input JSON.
 | `DELETE /api/v1/embeddings/profiles/{name}` | `{ "ok": true }` | `embedding_profiles(action="delete", name=…)` |
 | `POST /api/v1/embeddings/run` | `{ "session_ref", "profile", "documents": […], "limits"?: {…}, "continuation_token"?: "…", "omit_vectors"?: bool }` -> `{ "run_id", "automatic_continuation": true, … }` | `run_embeddings` |
 | `GET /api/v1/embeddings/runs` | Recent automatic run metadata | `embedding_runs(action="list")` |
-| `GET /api/v1/embeddings/runs/{id}` | One automatic run, including batch event IDs and counts | `embedding_runs(action="get", run_id=…)` |
+| `GET /api/v1/embeddings/runs/{id}` | One automatic run, including batch event IDs, counts, and latest progress | `embedding_runs(action="get", run_id=…)` |
 | `GET /api/v1/embeddings/results` | Collection metadata | `embedding_results(action="list")` |
 | `GET /api/v1/embeddings/results/{id}` | Full `record`, including `result` | `embedding_results(action="get", name=…)` |
 | `POST /api/v1/embeddings/results` | `{ "session_ref", "event_id": 42 }` | `embedding_results(action="save", session_ref=…, event_id=42)` |
@@ -455,12 +476,12 @@ a workspace-local error; there is no shared server-owned profile fallback.
 | --- | --- |
 | `EmbeddingError`, `EmbeddingRunConflict` | Invalid configuration/request/result errors and active-run conflicts |
 | `encode`, `text`, `fields` | Strict JSON, bounded UTF-8 strings, and field allowlists |
-| `profile_config`, `plugin_request`, `plugin_command`, `result_payload` | Normalize profiles, bound final requests, derive exact PE commands, validate selected output |
+| `profile_config`, `plugin_request`, `automatic_plugin_request`, `plugin_command`, `result_payload`, `validate_progress_transition` | Normalize profiles, bound final requests, drop optional progress only when needed to fit the plugin envelope, derive exact PE commands, validate selected output and cumulative progress |
 | `validate_limits` | Merge optional per-request limits with defaults, reject values above hard ceilings |
 | `encode_continuation_token`, `decode_continuation_token` | Base64url token encoding/decoding for stateless and resumable batch continuation |
 | `DEFAULT_LIMITS`, `HARD_CEILINGS` | Per-request limit defaults and hard ceilings |
 | `DEFAULT_PROFILE_PATH`, `default_profile` | Locate, read, and validate the canonical repository preset independently of the working directory |
-| `EmbeddingStore.__init__`, `close` | Owner-only SQLite setup, restart interruption of unfinished runs, and connection lifecycle |
+| `EmbeddingStore.__init__`, `close` | Owner-only SQLite setup and progress-column migration, restart interruption of unfinished runs, and connection lifecycle |
 | `EmbeddingStore.get`, `put`, `delete` | Parameterized record access and atomic writes |
 | `EmbeddingStore._public_run`, `_run_error`, `begin_run`, `advance_run`, `fail_run`, `get_run`, `list_runs` | Project safe run metadata, bound stored errors, persist run state, correlate output events, and queue bounded continuations |
 | `embedding_api` | Shared profile, queue, and result REST dispatch |
@@ -472,7 +493,7 @@ a workspace-local error; there is no shared server-owned profile fallback.
 | `tool_embedding_profiles`, `tool_run_embeddings`, `tool_embedding_runs`, `tool_embedding_results` | Shared AI/MCP tool handlers |
 | `compact_embedding_payload` | Vector-free AI/MCP projection; leaves persisted results unchanged |
 | MCP `embedding_profiles`, `run_embeddings`, `embedding_runs`, `embedding_results` | Typed FastMCP wrappers |
-| JS `message`, `request`, `perform` | Status messages, authenticated API calls, busy/error handling |
+| JS `message`, `request`, `stopRunPolling`, `formatRunStatus`, `pollRun`, `perform` | Status messages, authenticated API calls, automatic run polling, busy/error handling |
 | JS `readForm`, `fillForm`, `download` | Edit/import/export configuration and result JSON |
 | JS `modelFromForm`, `fillModel`, `syncPreset` | Preserve model settings and identify the tested preset or custom configuration |
 | JS `addLabel`, `renderLabels`, `updateEditor` | Build labeled category rows, keep copy checkboxes aligned, and reveal optional controls |
@@ -481,7 +502,7 @@ a workspace-local error; there is no shared server-owned profile fallback.
 | JS `refreshProfiles`, `refreshResults` | Load saved data and create safe text-only result controls |
 | `_check_embedding_contract` | Check editor HTML/controller/documentation wiring in `make check` |
 | JS test `fixture`, `Element`, `request`, `get`, `click`, `change`, `label` | Minimal DOM/API adapter and editable label access for controller tests without a browser |
-| `EmbeddingValidationTests`, `EmbeddingWorkspaceTests`, `EmbeddingServerTests`, `EmbeddingLimitsAndContinuationTests`, `output_event` | Validation, reopen persistence, owner isolation, exact-event selection, HTTP/CLI/server checks, configurable limits, continuation tokens, omit_vectors |
+| `EmbeddingValidationTests`, `EmbeddingWorkspaceTests`, `EmbeddingServerTests`, `EmbeddingLimitsAndContinuationTests`, `output_event` | Validation, reopen persistence, owner isolation, exact-event selection, HTTP/CLI/server checks, configurable limits, continuation tokens, omit_vectors, progress compatibility and monotonicity |
 
 `EmbeddingWorkspaceTests.test_cli_copy_profile_directory_run_and_result_round_trip`
 exercises CLI profile import/export/reimport, directory and UNC dispatch, and

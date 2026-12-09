@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ from workspace_service import WorkspaceService, WorkspaceRequestHandler
 CONFIG = json.loads((Path(__file__).resolve().parents[1] / "examples/embedding-profile.json").read_text())
 
 
-def output_event(event_id=4, has_more=False, continuation_token=None, command=None):
+def output_event(event_id=4, has_more=False, continuation_token=None, command=None, progress=None):
     """Return one embedding output fixture, independent of unrelated events."""
     body = {
         "model": CONFIG["model"]["repo"], "revision": CONFIG["model"]["revision"],
@@ -32,6 +33,8 @@ def output_event(event_id=4, has_more=False, continuation_token=None, command=No
         body["has_more"] = True
     if continuation_token is not None:
         body["continuation_token"] = continuation_token
+    if progress is not None:
+        body["progress"] = progress
     event = {"id": event_id, "type": "output", "body": json.dumps(body)}
     if command is not None:
         event["command"] = command
@@ -126,6 +129,37 @@ class EmbeddingValidationTests(unittest.TestCase):
         with self.assertRaises(EmbeddingError):
             profile_config(config)
 
+    def test_result_progress_is_bounded_and_monotonic(self):
+        progress = {
+            "phase": "embedding",
+            "enumerated_files": 4,
+            "processed_files": 2,
+            "copied_files": 1,
+            "current_path": r"C:\Lab\next.txt",
+        }
+        event = output_event(has_more=True, continuation_token=encode_continuation_token([r"C:\Lab"], 1),
+                             progress=progress)
+        self.assertEqual(result_payload(event)["progress"]["processed_files"], 2)
+        for mutation in (
+            lambda p: p.update(phase="waiting"),
+            lambda p: p.update(enumerated_files=-1),
+            lambda p: p.update(processed_files=5),
+            lambda p: p.update(copied_files=3),
+        ):
+            with self.subTest(mutation=mutation):
+                event = output_event(has_more=True, continuation_token=encode_continuation_token([r"C:\Lab"], 1),
+                                     progress=progress)
+                data = json.loads(event["body"])
+                mutation(data["progress"])
+                event["body"] = json.dumps(data)
+                with self.assertRaisesRegex(EmbeddingError, "progress"):
+                    result_payload(event)
+        terminal = output_event(progress={**progress, "phase": "complete"})
+        self.assertEqual(result_payload(terminal)["progress"]["phase"], "complete")
+        with self.assertRaisesRegex(EmbeddingError, "progress phase"):
+            result_payload(output_event(has_more=True, continuation_token=encode_continuation_token([r"C:\Lab"], 1),
+                                        progress={**progress, "phase": "complete"}))
+
     def test_copy_filters_select_labels_and_threshold(self):
         """Copies stay on documents matching the selected label names."""
         config = copy.deepcopy(CONFIG)
@@ -181,6 +215,41 @@ class EmbeddingValidationTests(unittest.TestCase):
             for suffix in ("-wal", "-shm"):
                 self.assertEqual(Path(str(path) + suffix).stat().st_mode & 0o777, 0o600)
             store.close()
+
+    def test_existing_run_tables_gain_progress_without_losing_rows(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "embeddings.db"
+            db = sqlite3.connect(path)
+            db.execute("""CREATE TABLE embedding_runs (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                profile TEXT NOT NULL,
+                request TEXT NOT NULL,
+                expected_command TEXT NOT NULL,
+                state TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT,
+                batch_count INTEGER NOT NULL DEFAULT 0,
+                event_ids TEXT NOT NULL DEFAULT '[]',
+                document_count INTEGER NOT NULL DEFAULT 0,
+                error_count INTEGER NOT NULL DEFAULT 0,
+                copied_count INTEGER NOT NULL DEFAULT 0,
+                copy_directories TEXT NOT NULL DEFAULT '[]',
+                error TEXT
+            )""")
+            db.execute(
+                "INSERT INTO embedding_runs "
+                "(id,session_id,profile,request,expected_command,state,created_at,updated_at) "
+                "VALUES('old','s1','strategy','{}','cmd','succeeded','now','now')"
+            )
+            db.commit()
+            db.close()
+            store = EmbeddingStore(path)
+            self.addCleanup(store.close)
+            run = store.get_run("old")
+            self.assertEqual(run["status"], "succeeded")
+            self.assertEqual(run["progress"], {})
 
 
 class EmbeddingWorkspaceTests(unittest.TestCase):
@@ -440,6 +509,8 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
             plugin_request(CONFIG, ["C:\\a.txt"], limits={"max_documents": 8})
         with self.assertRaisesRegex(EmbeddingError, "deployed plugin"):
             plugin_request(CONFIG, ["C:\\a.txt"], omit_vectors=True)
+        with self.assertRaisesRegex(EmbeddingError, "deployed plugin"):
+            plugin_request(CONFIG, ["C:\\a.txt"], report_progress=True)
         # Default request (no extended fields) must still work.
         req = plugin_request(CONFIG, ["C:\\a.txt"])
         self.assertIn("input", req)
@@ -466,7 +537,10 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
             store.advance_run("s1", output_event(9, has_more=True, continuation_token=token,
                                                  command=plugin_command(queued[0])), fake_queue)
             self.assertEqual(len(queued), 2)
-            self.assertEqual(store.get_run(payload["run_id"])["status"], "queued")
+            run = store.get_run(payload["run_id"])
+            self.assertEqual(run["status"], "queued")
+            self.assertEqual(run["progress"]["phase"], "embedding")
+            self.assertEqual(run["progress"]["processed_files"], 2)
 
     def test_automatic_continuation_reuses_accepted_extended_fields_without_gate(self):
         with tempfile.TemporaryDirectory() as root:
@@ -599,6 +673,7 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
         self.assertNotIn("limits", payload)
         self.assertNotIn("continuation_token", payload)
         self.assertNotIn("omit_vectors", payload)
+        self.assertNotIn("report_progress", payload)
 
     def test_request_with_continuation_token(self):
         docs = [r"C:\Lab"]
@@ -612,6 +687,73 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
         req = plugin_request(CONFIG, ["C:\\a.txt"], omit_vectors=True)
         payload = json.loads(req["input"])
         self.assertIs(payload["omit_vectors"], True)
+
+    def test_request_with_report_progress(self):
+        req = plugin_request(CONFIG, ["C:\\a.txt"], report_progress=True)
+        payload = json.loads(req["input"])
+        self.assertIs(payload["report_progress"], True)
+
+    def test_api_run_drops_optional_progress_when_it_alone_exceeds_input_limit(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            docs = [f"C:\\{i}-" + "a" * 779 + ".txt" for i in range(4)]
+            queued = []
+
+            def fake_queue(session_ref, request):
+                queued.append(request)
+                return 200, {"ok": True, "session_id": session_ref}
+
+            status, result = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s1", "documents": docs},
+                queue=fake_queue,
+            )
+            self.assertEqual(status, 200)
+            payload = json.loads(queued[0]["input"])
+            self.assertNotIn("report_progress", payload)
+            self.assertLessEqual(len(queued[0]["input"].encode()), 4096)
+            with store.lock:
+                request_spec = json.loads(store.db.execute(
+                    "SELECT request FROM embedding_runs WHERE id=?", (result["run_id"],)
+                ).fetchone()[0])
+            self.assertIs(request_spec["report_progress"], False)
+
+    def test_continuation_drops_optional_progress_when_it_alone_exceeds_input_limit(self):
+        import base64
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            docs = [f"C:\\{i}-" + "a" * 755 + ".txt" for i in range(4)]
+            queued = []
+
+            def fake_queue(session_ref, request):
+                queued.append(request)
+                return 200, {"ok": True, "session_id": session_ref}
+
+            status, payload = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s1", "documents": docs},
+                queue=fake_queue,
+            )
+            self.assertEqual(status, 200)
+            self.assertIs(json.loads(queued[0]["input"])["report_progress"], True)
+            token_payload = f"v3\0{_rmm_embeddings_mod._hash_document_paths(docs)}\0" + "1\0" + "a" * 32
+            token = base64.urlsafe_b64encode(token_payload.encode()).rstrip(b"=").decode()
+            store.advance_run(
+                "s1",
+                output_event(31, has_more=True, continuation_token=token,
+                             command=plugin_command(queued[0])),
+                fake_queue,
+            )
+            self.assertEqual(len(queued), 2)
+            next_payload = json.loads(queued[1]["input"])
+            self.assertEqual(next_payload["continuation_token"], token)
+            self.assertNotIn("report_progress", next_payload)
+            self.assertLessEqual(len(queued[1]["input"].encode()), 4096)
+            self.assertEqual(store.get_run(payload["run_id"])["status"], "queued")
 
     def test_request_omit_vectors_requires_labels(self):
         """omit_vectors without labels produces no useful output."""
@@ -780,10 +922,14 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
             run_id = payload["run_id"]
             self.assertEqual(store.get_run(run_id)["status"], "queued")
             self.assertEqual(queued[0][0], "session-full")
+            self.assertIs(json.loads(queued[0][1]["input"])["report_progress"], True)
 
             token = encode_continuation_token(docs, 2)
             first = output_event(11, has_more=True, continuation_token=token,
-                                 command=plugin_command(queued[0][1]))
+                                 command=plugin_command(queued[0][1]),
+                                 progress={"phase": "embedding", "enumerated_files": 6,
+                                           "processed_files": 2, "copied_files": 1,
+                                           "current_path": r"C:\Lab\c.txt"})
             store.advance_run("session-full", first, fake_queue)
             self.assertEqual(len(queued), 2)
             self.assertEqual(json.loads(queued[1][1]["input"])["continuation_token"], token)
@@ -791,8 +937,13 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
             self.assertEqual(running["status"], "queued")
             self.assertEqual(running["batch_count"], 1)
             self.assertEqual(running["event_ids"], [11])
+            self.assertEqual(running["progress"]["phase"], "embedding")
+            self.assertEqual(running["progress"]["processed_files"], 2)
+            self.assertEqual(running["copied_count"], 1)
 
-            second = output_event(12, command=plugin_command(queued[1][1]))
+            second = output_event(12, command=plugin_command(queued[1][1]),
+                                  progress={"phase": "complete", "enumerated_files": 6,
+                                            "processed_files": 4, "copied_files": 1})
             store.advance_run("session-full", second, fake_queue)
             completed = store.get_run(run_id)
             self.assertEqual(completed["status"], "succeeded")
@@ -800,8 +951,42 @@ class EmbeddingLimitsAndContinuationTests(unittest.TestCase):
             self.assertEqual(completed["event_ids"], [11, 12])
             self.assertEqual(completed["document_count"], 4)
             self.assertEqual(completed["error_count"], 2)
+            self.assertEqual(completed["progress"]["phase"], "complete")
             self.assertEqual(embedding_api(store, "GET", ["embeddings", "runs", run_id])[1]["run"]["id"], run_id)
             self.assertEqual(embedding_api(store, "GET", ["embeddings", "runs"])[1]["runs"][0]["id"], run_id)
+
+    def test_api_run_rejects_regressing_progress_across_batches(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = EmbeddingStore(Path(root) / "embeddings.db")
+            self.addCleanup(store.close)
+            embedding_api(store, "POST", ["embeddings", "profiles", "strategy"], {"config": CONFIG})
+            docs = [r"C:\Lab"]
+            queued = []
+
+            def fake_queue(session_ref, request):
+                queued.append((session_ref, request))
+                return 200, {"ok": True, "session_id": session_ref}
+
+            status, payload = embedding_api(
+                store, "POST", ["embeddings", "run"],
+                {"profile": "strategy", "session_ref": "s1", "documents": docs},
+                queue=fake_queue,
+            )
+            self.assertEqual(status, 200)
+            token = encode_continuation_token(docs, 1)
+            first = output_event(21, has_more=True, continuation_token=token,
+                                 command=plugin_command(queued[0][1]),
+                                 progress={"phase": "embedding", "enumerated_files": 5,
+                                           "processed_files": 2, "copied_files": 1})
+            store.advance_run("s1", first, fake_queue)
+            second = output_event(22, command=plugin_command(queued[1][1]),
+                                  progress={"phase": "complete", "enumerated_files": 4,
+                                            "processed_files": 2, "copied_files": 1})
+            store.advance_run("s1", second, fake_queue)
+            run = store.get_run(payload["run_id"])
+            self.assertEqual(run["status"], "failed")
+            self.assertEqual(run["event_ids"], [21, 22])
+            self.assertEqual(run["progress"]["enumerated_files"], 5)
 
     def test_api_run_queues_progress_only_v3_continuation(self):
         import base64

@@ -64,6 +64,23 @@ func assertPluginCleanup(t *testing.T, root string) {
 	}
 }
 
+func TestPreparedPluginPECleanupRunsOnce(t *testing.T) {
+	calls := 0
+	prepared := &preparedPluginPE{cleanup: func() error {
+		calls++
+		return nil
+	}}
+	if err := prepared.cleanupStaging(); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepared.cleanupStaging(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("cleanup calls = %d, want 1", calls)
+	}
+}
+
 // TestWindowsPluginLifecycle covers CRT, new-thread TLS, errors, and cancellation.
 func TestWindowsPluginLifecycle(t *testing.T) {
 	invoke, root := pluginTestHost(t)

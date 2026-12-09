@@ -35,11 +35,14 @@ CLI commands or `embeddings` to those tools.
    Use ordinary path strings in structured arguments; escape backslashes when
    constructing JSON text.
 5. Record the returned `run_id` and poll `embedding_runs(action="get",
-   run_id=...)` or matching session events. The storage owner automatically
-   queues continuation batches; acceptance is not completion, and repeating an
-   accepted or uncertain run may duplicate processing or copies. A storage-owner
-   restart marks unfinished runs `interrupted` without replaying the last batch;
-   inspect retained events before starting replacement work.
+   run_id=...)` or matching session events. The latest `progress` object
+   reports phase plus cumulative processed and copied counts between short
+   plugin slices, with target-side enumeration detail when the current DLL
+   progress opt-in is enabled. The storage owner automatically queues
+   continuation batches; acceptance is not completion, and repeating an
+   accepted or uncertain run may duplicate processing or copies. A
+   storage-owner restart marks unfinished runs `interrupted` without replaying
+   the last batch; inspect retained events before starting replacement work.
 6. Inspect per-document errors and save verified output using
    `embedding_results(action="save", session_ref=..., event_id=...)`.
    Retrieve saved results with `action="list"` or `action="get", name=...`.
