@@ -214,23 +214,24 @@ CLI flags: `--max-file-bytes`, `--max-docx-xml-bytes`, `--max-tokens-per-documen
 ### Automatic continuation
 
 When a directory contains more files than one batch allows, when a slow share
-needs more enumeration time, or when the autonomous DLL reaches its nine-minute
-work budget inside the agent's ten-minute one-shot plugin timeout, the plugin
-may return `has_more: true` and a `continuation_token` in the result. A
-progress-only enumeration batch can contain an empty `results` list. The
-storage owner treats that token as an internal transport detail:
+needs more enumeration or document-read time, or when the autonomous DLL
+reaches its nine-minute work budget inside the agent's ten-minute one-shot
+plugin timeout, the plugin may return `has_more: true` and a
+`continuation_token` in the result. A progress-only scan/read batch can contain
+an empty `results` list. The storage owner treats that token as an internal
+transport detail:
 `POST /api/v1/embeddings/run` creates an automatic run record, watches the
 matching plugin output event, and queues the next batch with the same ordered
 document list until the plugin stops returning `has_more`.
 
 A single document that consumes the full work budget is returned as a
 per-document error so continuation advances instead of repeating the same
-timeout forever. A filesystem operation that stalls across two enumeration
-slices becomes a per-path error so later requested paths can still run. The
-token remains an opaque base64url-encoded string carrying either the older file
-cursor or a resumable target-side scan checkpoint. The REST request still
-accepts `continuation_token` for recovery from an older manually managed run,
-but normal WebUI, CLI, and MCP callers do not need to replay it.
+timeout forever. A filesystem operation that stalls across two enumeration or
+document-read slices becomes a per-path error so later requested paths can
+still run. The token remains an opaque base64url-encoded string carrying either
+the older file cursor or a resumable target-side scan checkpoint. The REST
+request still accepts `continuation_token` for recovery from an older manually
+managed run, but normal WebUI, CLI, and MCP callers do not need to replay it.
 
 ```bash
 python rmm_cli.py embeddings run strategy --session SESSION_ID \

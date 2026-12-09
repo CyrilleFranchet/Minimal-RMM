@@ -1,5 +1,16 @@
 # Progress Log
 
+## 2026-12-09 — Bound stalled embedding document reads
+
+- The autonomous embeddings DLL now bounds document snapshot open/stat/read
+  work behind the same resumable continuation model as directory enumeration.
+  A stalled SMB file returns a progress-only continuation before the parent
+  ten-minute timeout, retries once across the persisted v3 checkpoint, then
+  becomes an isolated per-document error so later files continue automatically.
+- Updated the operator workflow documentation to describe progress-only
+  continuation for both directory scans and document reads. Normal WebUI, CLI,
+  and MCP runs still replay continuation tokens automatically.
+
 ## 2026-12-08 — Return embedding continuations before plugin deadlines
 
 - The autonomous embeddings DLL now keeps a nine-minute internal work budget
