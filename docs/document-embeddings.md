@@ -206,7 +206,7 @@ that optional preflight token limit.
 | --- | ---: | ---: | --- |
 | `max_file_bytes` | 20 MiB | 64 MiB | Maximum size per input file |
 | `max_docx_xml_bytes` | 8 MiB | 32 MiB | Maximum decompressed XML per DOCX |
-| `max_tokens_per_document` | 0 (disabled) | 262 144 | Optional token budget per document |
+| `max_tokens_per_document` | 0 (disabled) | 262 144 | Optional hard preflight token reject per document |
 | `max_documents` | 32 | 256 | Documents per batch |
 | `max_depth` | 8 | 16 | Directory recursion depth |
 
@@ -273,6 +273,14 @@ separate bounded preparation phase before the ten-minute child execution
 timeout starts. This matters for the large autonomous DLL: transfer and
 staging time no longer consume the plugin's nine-minute continuation budget
 before `Run` begins.
+
+The autonomous DLL also keeps very large individual documents bounded without
+turning them into row errors. After 65,536 model-input tokens or 256 ONNX calls,
+it embeds a deterministic spread of natural chunk windows across the document
+instead of rejecting the file. This is approximate coverage, and the tokenizer
+still parses the full document once before selecting those windows. An explicit
+`limits.max_tokens_per_document` value still remains a hard operator-selected
+limit.
 
 ### Omit vectors
 

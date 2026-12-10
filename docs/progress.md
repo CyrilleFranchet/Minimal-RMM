@@ -5749,3 +5749,17 @@ beacon_detector's inter-arrival distribution bimodal `[~70ms, ~5000ms]` instead 
   recovery retry after ERROR_KEY_DELETED fails. Retry only ConnectServer before
   process creation, and fail the worker closed if reinitialization or identity
   cleanup fails. Windows cross-compilation does not validate lab behavior.
+
+## 2026-12-10 — Bound oversized autonomous embedding documents
+
+- The autonomous document embeddings DLL now treats its former 65,536-token
+  rejection threshold as a bounded inference budget. Very large files retain a
+  deterministic spread of natural chunk windows across the source instead of
+  failing with a token-limit row error.
+- Sampling is capped by both 65,536 model-input tokens and 256 ONNX calls, so
+  large routine exports in the Northwind lab do not turn one file into
+  unbounded work. An explicit `limits.max_tokens_per_document` value remains
+  the operator-selected hard rejection limit.
+- Added chunking regression coverage for oversized sampling and tiny-window
+  inference-call caps; host plugin tests and the autonomous C-archive compile
+  path pass with a sandbox-local Go cache.
