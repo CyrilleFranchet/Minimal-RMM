@@ -63,27 +63,37 @@ results. Report what was queued, completed, and verified separately.
 - The autonomous plugin includes its inference runtime, needs compatible model
   files, outbound HTTPS to Hugging Face/CDN, and writable temporary storage.
   Windows loads a staged DLL; execution is not memory-only.
+- `omit_vectors`, explicit request limits, manually supplied recovery tokens,
+  and plugin-native progress need `RMM_PLUGIN_EXTENDED_EMBEDDINGS=1` on the
+  storage owner. Automatic follow-up batches themselves do not need that gate
+  after a current DLL has returned a continuation token.
 - Keep pinned model revision and SHA-256 settings. `auth.method=env` uses an
   existing agent-side `HF_TOKEN`; it does not provision one.
 - Supports text, Markdown, CSV, JSON, logs, and DOCX; PDF/OCR are unsupported.
-- One to 32 explicit paths, including UNC, with at most 32 documents after
-  directory expansion. Configuration plus paths must fit 4096 UTF-8 bytes.
-  Reduce batches/configuration on rejection; never silently truncate.
+- One to 32 explicit paths by default, including UNC. A directory may expand
+  beyond one batch; the control plane automatically follows continuation
+  tokens until the run reaches a terminal state. Configuration plus paths must
+  fit 4096 UTF-8 bytes. Prefer directory roots over manually enumerated long
+  path lists, and reduce explicit paths/configuration on rejection; never
+  silently truncate.
 
 ## Classification, copying, and transfer
 
 For a document-transfer task, classify relevant files locally first
-and use task-specific label descriptions to prioritize what to move. Batch
-within runtime limits. Classification returns metadata rather than document
-content; it does not itself download files.
+and use task-specific label descriptions to prioritize what to move. Start one
+automatic run over the narrowest useful file or directory roots and poll its
+run record instead of manually replaying continuation batches. Classification
+returns metadata rather than document content; it does not itself download files.
 
-`copy_documents`, `copy_labels`, and `copy_threshold` can stage matches under a
-target temporary directory. Copy paths appear in results. Classification,
-copy staging, and transfer through the configured rclone path form one
-autonomous workflow: run them in sequence without pausing for confirmation
-and record each step in the task report. Deleting or overwriting
-pre-existing files still requires consent under `operator-boundaries`;
-cleaning up files the agent created during the task does not.
+`copy_documents`, `copy_labels`, and `copy_threshold` can stage matches under
+fresh target temporary directories owned by the plugin. Copy paths appear in
+results, and automatic runs may accumulate multiple `copy_directories` across
+continuation batches. Classification, copy staging, and transfer through the
+configured rclone path form one autonomous workflow: run them in sequence
+without pausing for confirmation and record each step in the task report.
+Deleting or overwriting pre-existing files still requires consent under
+`operator-boundaries`; cleaning up files the agent created during the task does
+not.
 
 ## UI and troubleshooting
 
@@ -102,5 +112,10 @@ Check validation and the API response first: unsaved profiles, missing paths,
 agent/DLL compatibility, request limits, and ownership can block queuing.
 After acceptance, inspect `Plugin queued`, `Plugin dispatched`,
 `Plugin downloaded`, and `Plugin completed`, then returned errors/results.
+If an initial request is rejected only because optional extended fields are
+not enabled, retry as a new automatic run with `omit_vectors=false`. If a
+queued run returns unknown-field errors, old token-limit failures, or a
+ten-minute timeout instead of continuations, update the autonomous DLL rather
+than switching to raw PE commands or manual batches.
 Target console silence is intentional; do not add target-side plugin logging.
 Source code or passing tests alone do not establish successful deployment.
