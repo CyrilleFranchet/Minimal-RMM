@@ -9,6 +9,7 @@ import socket
 import struct
 import io
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 import sys
 import time
 from pathlib import Path
@@ -22,6 +23,19 @@ from rmm_exegol_execution import DurableExegolBackend, ExecutionStore, NTP_PROBE
 
 
 class NtpProbeTests(unittest.TestCase):
+    @staticmethod
+    def _tlv(tag, value):
+        if len(value) < 128:
+            length = bytes([len(value)])
+        else:
+            raw = len(value).to_bytes((len(value).bit_length() + 7) // 8, 'big')
+            length = bytes([0x80 | len(raw)]) + raw
+        return bytes([tag]) + length + value
+
+    @classmethod
+    def _ldap_message(cls, message_id, payload):
+        return cls._tlv(0x30, cls._tlv(0x02, bytes([message_id])) + payload)
+
     def test_valid_and_invalid_wire_responses(self):
         for mode in ('valid', 'unsynchronized', 'stratum', 'zero', 'offset', 'delay', 'origin'):
             with self.subTest(mode=mode):
@@ -46,16 +60,93 @@ class NtpProbeTests(unittest.TestCase):
                         return reply
                 output_stream = io.StringIO()
                 with patch.object(socket, 'getaddrinfo', return_value=[(socket.AF_INET, socket.SOCK_DGRAM, 0, '', ('127.0.0.1', 123))]), \
-                     patch.object(socket, 'socket', FakeSocket), patch.object(sys, 'argv', ['probe', '127.0.0.1', 'FRAME:']), \
+                     patch.object(socket, 'socket', FakeSocket), patch.object(socket, 'create_connection', side_effect=OSError('no ldap')), \
+                     patch.object(sys, 'argv', ['probe', '127.0.0.1', 'FRAME:']), \
                      redirect_stdout(output_stream):
                     exec(NTP_PROBE, {})
                 output = json.loads(output_stream.getvalue().removeprefix('FRAME:'))
                 self.assertEqual(output['ok'], mode == 'valid')
                 if mode == 'valid':
                     self.assertLess(abs(output['offset_seconds']), 1)
+                    self.assertEqual(output['clock_offset_seconds'], 0)
                     self.assertEqual(output['source'], 'ntp')
                 else:
                     self.assertEqual(output['error'], 'dc_time_unavailable')
+
+    def test_ntp_offset_sign_matches_faketime_argument(self):
+        base = datetime(2026, 12, 11, 16, 2, tzinfo=timezone.utc).timestamp()
+
+        class FakeSocket:
+            def __init__(self, *args): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def settimeout(self, value): pass
+            def connect(self, address): pass
+            def send(self, request): self.request = request
+            def recv(self, size):
+                reply = bytearray(48)
+                reply[0], reply[1] = 0x24, 1
+                reply[24:32] = self.request[40:48]
+
+                def stamp(pos, value):
+                    shifted = value + 2208988800
+                    struct.pack_into('!II', reply, pos, int(shifted), int((shifted % 1) * 2**32))
+
+                stamp(32, base + 90.02)
+                stamp(40, base + 90.03)
+                return reply
+
+        output = io.StringIO()
+        with patch.object(socket, 'getaddrinfo', return_value=[(socket.AF_INET, socket.SOCK_DGRAM, 0, '', ('127.0.0.1', 123))]), \
+             patch.object(socket, 'socket', FakeSocket), patch.object(time, 'time', side_effect=[base, base + 0.1]), \
+             patch.object(sys, 'argv', ['probe', 'dc', 'FRAME:']), redirect_stdout(output):
+            exec(NTP_PROBE, {})
+        result = json.loads(output.getvalue().removeprefix('FRAME:'))
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['source'], 'ntp')
+        self.assertAlmostEqual(result['offset_seconds'], 89.975, places=3)
+        self.assertEqual(result['clock_offset_seconds'], 90)
+
+    def test_ldap_rootdse_fallback_reports_integer_offset(self):
+        base = datetime(2026, 12, 11, 16, 2, tzinfo=timezone.utc).timestamp()
+        result_code = self._tlv(0x0a, b'\x00') + self._tlv(0x04, b'') + self._tlv(0x04, b'')
+        bind = self._ldap_message(1, self._tlv(0x61, result_code))
+        attribute = self._tlv(0x30, self._tlv(0x04, b'currentTime') +
+                              self._tlv(0x31, self._tlv(0x04, b'20261211160242.0Z')))
+        entry = self._ldap_message(2, self._tlv(0x64, self._tlv(0x04, b'') +
+                                                self._tlv(0x30, attribute)))
+        done = self._ldap_message(2, self._tlv(0x65, result_code))
+
+        class NtpSocket:
+            def __init__(self, *args): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def settimeout(self, value): pass
+            def connect(self, address): raise OSError('udp blocked')
+
+        class LdapSocket:
+            def __init__(self):
+                self.buffer = bytearray(bind + entry + done)
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def settimeout(self, value): pass
+            def sendall(self, data): pass
+            def recv(self, size):
+                chunk = bytes(self.buffer[:size])
+                del self.buffer[:size]
+                return chunk
+
+        output = io.StringIO()
+        with patch.object(socket, 'getaddrinfo', return_value=[(socket.AF_INET, socket.SOCK_DGRAM, 0, '', ('127.0.0.1', 123))]), \
+             patch.object(socket, 'socket', NtpSocket), patch.object(socket, 'create_connection', return_value=LdapSocket()), \
+             patch.object(time, 'time', side_effect=[base, base + 0.2]), \
+             patch.object(sys, 'argv', ['probe', 'dc', 'FRAME:']), redirect_stdout(output):
+            exec(NTP_PROBE, {})
+        result = json.loads(output.getvalue().removeprefix('FRAME:'))
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['source'], 'ldap-rootdse')
+        self.assertAlmostEqual(result['offset_seconds'], 41.9, places=3)
+        self.assertEqual(result['clock_offset_seconds'], 42)
 
     def test_ipv4_fallback_and_ntp_era_rollover(self):
         now = 2200000000.25

@@ -22,31 +22,33 @@ The adapter exposes four synthetic Exegol tools to the AI session:
 
 | Tool | Arguments | Behavior |
 | --- | --- | --- |
-| `inspect_exegol_dc_time` | `container_name`, `dc` | Query NTP on UDP 123 from the container and return UTC times, offset, measurement time, and round-trip estimate. |
+| `inspect_exegol_dc_time` | `container_name`, `dc` | Query NTP on UDP 123 from the container, then anonymous LDAP RootDSE `currentTime` on TCP 389 if NTP is unavailable; return UTC times, offset, `clock_offset_seconds`, measurement time, and round-trip estimate. |
 | `list_exegol_executions` | None | Return the latest 100 owner-local handles and last observed states. |
 | `get_exegol_execution` | `execution_id`, optional byte `offset` and `limit` | Refresh state and retrieve up to 65536 output bytes. |
 | `cancel_exegol_execution` | `execution_id` | Persist cancellation intent; inspect the returned state and poll until termination is confirmed. |
 
 For suspected Kerberos clock skew, the AI can inspect DC time and explicitly
-pass the rounded DC-minus-container offset as `clock_offset_seconds` on the
-affected command, or use an offset supplied by the operator. This wraps that
-command in `faketime --exclude-monotonic` and leaves the supervisor on real
-time. The offset is not applied automatically or saved for later commands;
-re-measure when it may be stale. NTP requires UDP 123 reachability, which is
-not guaranteed by a TCP-only pivot. Probe failure is explicit. The container
-needs `python3`, `timeout`, and `faketime`; unavailable dependencies cause the
-command or probe to fail rather than falling back to a system clock change.
-The probe allows up to 10 seconds per address within a 45-second socket
+pass the returned DC-minus-container `clock_offset_seconds` on the affected
+command, or use an offset supplied by the operator. This wraps that command in
+`faketime --exclude-monotonic` and leaves the supervisor on real time. The
+offset is not applied automatically or saved for later commands; re-measure
+when it may be stale. The probe prefers NTP over UDP 123, then falls back to
+anonymous LDAP RootDSE `currentTime` over TCP 389 when NTP is unavailable.
+This matters for pivots where TCP works but UDP does not. Probe failure is
+explicit only after both transports fail. The container needs `python3`,
+`timeout`, and `faketime`; unavailable dependencies cause the command or probe
+to fail rather than falling back to a system clock change. The probe allows up
+to 30 seconds for NTP while reserving time for LDAP within a 45-second socket
 deadline, plus DNS time within an overall 55-second command timeout. The
-configured execution deadline can end it sooner. It tries resolved addresses,
-handles NTP era
-rollover using the local clock as a reference, and frames its result so shell
-startup output does not corrupt it. An unresolved probe for the same container
-and DC reuses its execution handle; recover an unknown outcome with
-`get_exegol_execution` before launching another probe. NTP is unauthenticated; treat the measured
-offset as an estimate from the selected server, not as a trusted time source.
-Some executables do not honor libfaketime, and ticket caches and other
-applications may use different clock domains. Verify the actual client.
+configured execution deadline can end it sooner. It tries resolved NTP
+addresses, handles NTP era rollover using the local clock as a reference, and
+frames its result so shell startup output does not corrupt it. An unresolved
+probe for the same container and DC reuses its execution handle; recover an
+unknown outcome with `get_exegol_execution` before launching another probe.
+NTP and anonymous LDAP are unauthenticated; treat the measured offset as an
+estimate from the selected server, not as a trusted time source. Some
+executables do not honor libfaketime, and ticket caches and other applications
+may use different clock domains. Verify the actual client.
 
 The adapter rejects common explicit system clock changes and instructs the AI
 not to change system time. This check is best effort, not a security boundary:

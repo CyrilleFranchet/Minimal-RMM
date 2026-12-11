@@ -50,6 +50,7 @@ func TestPowerShellHostScriptMapsPluginBytesWithoutFiles(t *testing.T) {
 		"DLL_PROCESS_ATTACH",
 		"plugin PE must be PE32+ amd64",
 		"forwarded plugin exports are unsupported",
+		"unchecked((long)K(b, e + 24 + 24))",
 		"invalid plugin frame sizes",
 		"ReadUInt32",
 		"[Console]::Out.Write([P]::Invoke($exportName, 16777216))",
@@ -71,6 +72,9 @@ func TestPowerShellHostScriptMapsPluginBytesWithoutFiles(t *testing.T) {
 		if strings.Contains(script, forbidden) {
 			t.Fatalf("the host script must not touch the filesystem: found %q", forbidden)
 		}
+	}
+	if strings.Contains(script, "g.ToInt64() - (long)U(b, e + 24 + 24)") {
+		t.Fatal("the PE32+ mapper must not truncate the 64-bit image base before applying relocations")
 	}
 }
 
@@ -123,7 +127,7 @@ func TestPowerShellLibraryHostScriptExcludesManualMapper(t *testing.T) {
 		"ReadBytes",
 		"relocation",
 		"forwarded plugin exports",
-		"class P {",    // must use PLib, not the manual-mapper class
+		"class P {", // must use PLib, not the manual-mapper class
 		"class P\n",
 	}
 	for _, bad := range forbidden {

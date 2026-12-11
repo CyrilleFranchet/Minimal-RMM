@@ -36,7 +36,7 @@ jobs:
         shell: cmd
         run: >-
           cl /nologo /LD /MT /O2 agent-go\testdata\legacy_plugin.c
-          /link /OUT:legacy_plugin.dll
+          /link /DYNAMICBASE /BASE:0x212310000 /OUT:legacy_plugin.dll
       - name: Check runtime dependencies
         shell: pwsh
         run: |
@@ -68,4 +68,6 @@ jobs:
         run: |
           $env:RMM_MSVC_TEST_DLL = (Resolve-Path ../legacy_plugin.dll).Path
           $env:RMM_MSVC_TEST_AGENT = (Resolve-Path ../agent.exe).Path
-          go test -buildvcs=false -count=1 -v -run TestLegacyPluginLifecycle .
+          $tests = 'TestLegacyPluginLifecycle|' +
+            'TestMemoryHostedLegacyPluginLifecycle'
+          go test -buildvcs=false -count=1 -v -run $tests .

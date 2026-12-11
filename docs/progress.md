@@ -1,5 +1,32 @@
 # Progress Log
 
+## 2026-12-11 — Fall back to LDAP for Exegol DC clock probes
+
+- Extended `inspect_exegol_dc_time` to prefer NTP on UDP 123 but fall back to
+  anonymous RootDSE `currentTime` over TCP 389 when a pivot does not carry NTP.
+  Successful probes now return the integer `clock_offset_seconds` value that
+  can be passed directly to the next supervised command.
+- Added regression coverage for non-zero NTP offset sign handling and the LDAP
+  fallback path, and updated the Exegol execution contract to describe the
+  shared deadline and fallback transport.
+
+## 2026-12-11 — Preserve PE32+ image bases in hosted plugin children
+
+- Fixed the PowerShell-hosted manual PE mapper used by memory-hosted Go
+  sessions to read the full 64-bit preferred image base before applying DIR64
+  relocations. The previous mapper truncated PE32+ image bases to 32 bits,
+  which could break unmarked 64-bit plugins such as `socks.dll` and `tun.dll`
+  before their relay loop became usable.
+- Added a regression assertion to the generated PowerShell host script and
+  a native Windows legacy-plugin lifecycle test that forces a >32-bit preferred
+  base, then corrected the Go agent documentation: memory-hosted sessions use
+  the PowerShell child host for both one-shot plugins and long-lived channel
+  plugins, while Windows-loader plugins retain protected temporary staging.
+- Validation: host `go test -buildvcs=false ./...` passed with localhost
+  listener access, Windows amd64 test compilation passed, and focused YAML /
+  Markdown checks passed. The new native PowerShell-child lifecycle case still
+  needs the Windows loader workflow or a lab replay.
+
 ## 2026-12-09 — Poll autonomous embedding progress between short slices
 
 - The autonomous embeddings DLL now uses one-minute active scan and processing

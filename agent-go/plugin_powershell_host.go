@@ -71,7 +71,7 @@ public static class P {
             if ((long)ro + (long)len > b.Length) throw new Exception("plugin section data is truncated");
             Marshal.Copy(b, (int)ro, new IntPtr(g.ToInt64() + va), (int)len);
         }
-        long delta = g.ToInt64() - (long)U(b, e + 24 + 24);
+        long delta = g.ToInt64() - unchecked((long)K(b, e + 24 + 24));
         if (delta != 0) {
             uint dir = U(b, e + 24 + 152), dsz = U(b, e + 24 + 156);
             if (dir == 0 || dsz == 0) throw new Exception("plugin PE cannot be rebased: it has no base relocations");

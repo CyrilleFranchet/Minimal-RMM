@@ -1267,7 +1267,7 @@ Prefix matching is case-insensitive and accepts optional whitespace before and
 after the colon. A prefix must be followed by a command body, for example
 `pwsh: Get-Date` or `PS:Get-Date`.
 
-## PowerShell-hosted one-shot plugin child for memory-hosted sessions
+## PowerShell-hosted plugin child for memory-hosted sessions
 
 Plugin implementations live in the plugin repository
 (`Minimal-RMM-plugins/screenshot`, `socks`, `tun`, …) as DLLs exporting the
@@ -1294,22 +1294,24 @@ plugin-owned `__PLUGIN_COMMAND__` dispatches — `loadPluginPE`
 
 The C# mapper (`agent-go/plugin_powershell_host.go`) mirrors the agent's
 own manual mapper: PE32+ amd64 validation, header and section copy, DIR64
-relocations, import resolution, `DLL_PROCESS_ATTACH`, an export-table walk
-that rejects forwarded exports, and the shared `Run` ABI invoked through a
-delegate. Nothing is written to disk — no agent image, no plugin file —
-exactly like the copy-of-self `--plugin-child`; Add-Type compilation may
-create transient CodeDom compiler scratch under `%TEMP%`, the documented
+relocations using the full 64-bit preferred image base, import resolution,
+`DLL_PROCESS_ATTACH`, an export-table walk that rejects forwarded exports,
+and the shared `Run` ABI invoked through a delegate. Nothing is written to
+disk for unmarked plugins — no agent image, no plugin file — exactly like
+the copy-of-self `--plugin-child`; Add-Type compilation may create
+transient CodeDom compiler scratch under `%TEMP%`, the documented
 loader-chain exception. A bad plugin crashes only the child, never the
-agent or its host. Because the child maps manually, a plugin opting into
-the Windows loader (`RMMRequiresWindowsLoader`, which genuinely requires an
-on-disk library load) fails with an explicit error directing to a
-copy-of-self child. Long-lived channel plugins (socks/tun) start through
-`loadPluginPEContext` (the pluginController path), keep the copy-of-self
-child and their `RMM_IN_MEMORY` guard — the PowerShell host serves one-shot
-invocations only. `__SPAWNAS_STAGED__` remains the escape hatch that
+agent or its host. Plugins opting into the Windows loader
+(`RMMRequiresWindowsLoader`) use the same protected temporary DLL staging
+path as an on-disk session, then run through a PowerShell child that calls
+`LoadLibraryExW`; this is required for CRT initialization and TLS callbacks.
+Long-lived channel plugins (socks/tun) start through `loadPluginPEContext`
+(the `pluginController` path) and use the same PowerShell child host from a
+memory-hosted session, so their lifetime still follows the caller-owned
+cancellation context. `__SPAWNAS_STAGED__` remains the escape hatch that
 creates a full on-disk session when needed. Native Windows validation of
-the memory-hosted plugin path, including the screenshot capture, remains
-outstanding.
+the memory-hosted plugin path, including screenshot and pivot transport,
+remains outstanding.
 
 ## Plugin child identity
 

@@ -35,12 +35,23 @@ CLOCK_SET = re.compile(r'(?i)(?:\bdate\s+(?:-[uR]+\s+)*(?:-[^\s]*s\b|--set(?:\s|
 
 NTP_PROBE = r'''import datetime,json,socket,struct,sys,time
 host,marker=sys.argv[1:3]
-try:
+deadline=time.monotonic()+45
+def timeout(limit=10):
+    remaining=deadline-time.monotonic()
+    if remaining<=0: raise TimeoutError('time probe deadline exceeded')
+    return min(limit,remaining)
+def iso(epoch):
+    return datetime.datetime.fromtimestamp(epoch,datetime.timezone.utc).isoformat()
+def emit(source,offset,delay,t4):
+    print(marker+json.dumps({'ok':True,'source':source,'dc':host,'offset_seconds':offset,
+        'clock_offset_seconds':int(round(offset)),'round_trip_seconds':delay,
+        'measured_at_utc':iso(t4),'dc_time_utc':iso(t4+offset),'local_time_utc':iso(t4)}))
+def ntp():
     infos=socket.getaddrinfo(host,123,type=socket.SOCK_DGRAM)
-    deadline=time.monotonic()+45
+    ntp_deadline=min(deadline-10,time.monotonic()+30)
     for index,(family,kind,proto,_,address) in enumerate(infos):
         try:
-            remaining=deadline-time.monotonic()
+            remaining=min(timeout(),ntp_deadline-time.monotonic())
             if remaining<=0: break
             with socket.socket(family,kind,proto) as s:
                 s.settimeout(min(10,remaining/(len(infos)-index)))
@@ -63,19 +74,104 @@ try:
             delay=(t4-t1)-(t3-t2)
             if abs(offset)>604800 or t3<t2 or not -0.05<=delay<=20:
                 continue
-            break
+            return offset,delay,t4
         except (OSError,ValueError,OverflowError,struct.error):
             continue
+    raise OSError('no reachable NTP server')
+def ber_len(length):
+    if length<128: return bytes([length])
+    raw=length.to_bytes((length.bit_length()+7)//8,'big')
+    return bytes([0x80|len(raw)])+raw
+def tlv(tag,value):
+    return bytes([tag])+ber_len(len(value))+value
+def ldap_message(message_id,payload):
+    return tlv(0x30,tlv(0x02,bytes([message_id]))+payload)
+def decode_len(data,pos):
+    if pos>=len(data): raise ValueError('missing BER length')
+    first=data[pos]; pos+=1
+    if first<128: return first,pos
+    count=first&0x7f
+    if count==0 or count>4 or pos+count>len(data): raise ValueError('invalid BER length')
+    return int.from_bytes(data[pos:pos+count],'big'),pos+count
+def fields(data):
+    pos=0
+    while pos<len(data):
+        tag=data[pos]; length,pos=decode_len(data,pos+1); end=pos+length
+        if end>len(data): raise ValueError('truncated BER value')
+        yield tag,data[pos:end]
+        pos=end
+def recv_exact(s,length):
+    data=bytearray()
+    while len(data)<length:
+        chunk=s.recv(length-len(data))
+        if not chunk: raise OSError('LDAP connection closed')
+        data.extend(chunk)
+    return bytes(data)
+def recv_tlv(s):
+    tag=recv_exact(s,1)[0]
+    first=recv_exact(s,1)[0]
+    if first<128:
+        length=first
     else:
-        raise OSError('no reachable time server')
-    if remaining<=0:
-        raise OSError('time server deadline exceeded')
-    print(marker+json.dumps({'ok':True,'source':'ntp','dc':host,'offset_seconds':offset,
-        'round_trip_seconds':delay,'measured_at_utc':datetime.datetime.fromtimestamp(t4,datetime.timezone.utc).isoformat(),
-        'dc_time_utc':datetime.datetime.fromtimestamp(t4+offset,datetime.timezone.utc).isoformat(),
-        'local_time_utc':datetime.datetime.fromtimestamp(t4,datetime.timezone.utc).isoformat()}))
+        count=first&0x7f
+        if count==0 or count>4: raise ValueError('invalid BER length')
+        length=int.from_bytes(recv_exact(s,count),'big')
+    if length>65536: raise ValueError('LDAP frame too large')
+    return tag,recv_exact(s,length)
+def ldap_result(body):
+    result=list(fields(body))
+    if not result or result[0][0]!=0x0a or result[0][1]!=b'\x00':
+        raise OSError('LDAP operation failed')
+def generalized_time(value):
+    text=value.decode('ascii')
+    if not text.endswith('Z'): raise ValueError('invalid LDAP time')
+    text=text[:-1]
+    form='%Y%m%d%H%M%S.%f' if '.' in text else '%Y%m%d%H%M%S'
+    return datetime.datetime.strptime(text,form).replace(tzinfo=datetime.timezone.utc).timestamp()
+def ldap():
+    bind=ldap_message(1,tlv(0x60,tlv(0x02,b'\x03')+tlv(0x04,b'')+tlv(0x80,b'')))
+    search_body=(tlv(0x04,b'')+tlv(0x0a,b'\x00')+tlv(0x0a,b'\x00')+tlv(0x02,b'\x00')+
+        tlv(0x02,b'\x05')+tlv(0x01,b'\x00')+tlv(0x87,b'objectClass')+
+        tlv(0x30,tlv(0x04,b'currentTime')))
+    search=ldap_message(2,tlv(0x63,search_body))
+    with socket.create_connection((host,389),timeout=timeout()) as s:
+        s.settimeout(timeout())
+        s.sendall(bind)
+        tag,body=recv_tlv(s)
+        message=list(fields(body))
+        if tag!=0x30 or len(message)<2 or message[0]!=(0x02,b'\x01') or message[1][0]!=0x61:
+            raise OSError('invalid LDAP bind response')
+        ldap_result(message[1][1])
+        t1=time.time(); s.sendall(search)
+        current=None
+        while True:
+            tag,body=recv_tlv(s)
+            message=list(fields(body))
+            if tag!=0x30 or len(message)<2 or message[0]!=(0x02,b'\x02'):
+                raise OSError('invalid LDAP search response')
+            op,content=message[1]
+            if op==0x64:
+                entry=list(fields(content))
+                if len(entry)<2 or entry[1][0]!=0x30: raise OSError('invalid LDAP entry')
+                for attr_tag,attr_body in fields(entry[1][1]):
+                    attr=list(fields(attr_body))
+                    if attr_tag==0x30 and len(attr)>=2 and attr[0]==(0x04,b'currentTime') and attr[1][0]==0x31:
+                        values=list(fields(attr[1][1]))
+                        if values and values[0][0]==0x04: current=values[0][1]
+            elif op==0x65:
+                ldap_result(content)
+                if current is None: raise OSError('LDAP currentTime missing')
+                t4=time.time(); dc=generalized_time(current); midpoint=(t1+t4)/2
+                offset=dc-midpoint; delay=t4-t1
+                if abs(offset)>604800 or not 0<=delay<=20: raise OSError('invalid LDAP time')
+                return offset,delay,t4
+try:
+    try:
+        emit('ntp',*ntp())
+    except (OSError,ValueError,OverflowError,IndexError,struct.error):
+        emit('ldap-rootdse',*ldap())
 except (OSError,ValueError,OverflowError,IndexError,struct.error):
-    print(marker+json.dumps({'ok':False,'error':'dc_time_unavailable','guidance':'Check UDP 123 routing or supply an operator-provided offset.'}))
+    print(marker+json.dumps({'ok':False,'error':'dc_time_unavailable','guidance':'Check UDP 123 or TCP 389 routing, or supply an operator-provided offset.'}))
 '''
 
 
@@ -168,8 +264,9 @@ def recovery_tools():
                                'additionalProperties': False}}}
     key = {'execution_id': {'type': 'string', 'pattern': '^[a-f0-9]{32}$'}}
     return [
-        tool('inspect_exegol_dc_time', 'Measure a DC clock using NTP over UDP 123 from the Exegol container. '
-             'If unavailable, ask the operator for an offset; do not alter system time.',
+        tool('inspect_exegol_dc_time', 'Measure a DC clock from the Exegol container using NTP over UDP 123, '
+             'then anonymous LDAP RootDSE currentTime over TCP 389 as a fallback. '
+             'If both are unavailable, ask the operator for an offset; do not alter system time.',
              {'container_name': {'type': 'string'}, 'dc': {'type': 'string'}}, ['container_name', 'dc']),
         tool('list_exegol_executions', 'List your recent durable Exegol execution handles. '
              'States are last observations; use get_exegol_execution to refresh.', {}, []),
@@ -205,7 +302,7 @@ class DurableExegolBackend:
             'Stopping the AI job stops waiting; cancel_exegol_execution explicitly stops a command. '
             'Use list_exegol_executions to recover handles after reconnecting. '
             'Never change host or container system time. For suspected Kerberos skew, use '
-            'inspect_exegol_dc_time, then set clock_offset_seconds only on the affected command. '
+            'inspect_exegol_dc_time, then set its returned clock_offset_seconds only on the affected command. '
             'If measurement fails, request an operator-provided offset. Do not retry automatically.')
 
     async def __aenter__(self):
@@ -311,7 +408,7 @@ class DurableExegolBackend:
                 guidance = ('Use get_exegol_execution with this execution ID to recover its outcome; '
                             'do not launch another probe while the outcome is unknown.'
                             if response.get('state') in {'outcome_unknown', 'not_found'} else
-                            'Check UDP 123 routing or provide an operator-measured offset.')
+                            'Check UDP 123 and TCP 389 routing or provide an operator-measured offset.')
                 return json.dumps({'ok': False, 'error': 'dc_time_probe_failed',
                                    'execution_id': response.get('execution_id'),
                                    'state': response.get('state'),

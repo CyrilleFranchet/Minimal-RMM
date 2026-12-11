@@ -152,6 +152,21 @@ func TestLegacyPluginLifecycle(t *testing.T) {
 	assertPluginCleanup(t, root)
 }
 
+// TestMemoryHostedLegacyPluginLifecycle keeps the PowerShell-hosted manual
+// mapper honest for unmarked PE32+ plugins. Channel plugins such as socks.dll
+// and tun.dll use this path from an in-memory agent session.
+func TestMemoryHostedLegacyPluginLifecycle(t *testing.T) {
+	t.Setenv(memoryHostedEnv, "1")
+	invoke, root := pluginTestHost(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	result, err := invoke(ctx, "Run", "")
+	if err != nil || result != "legacy-ready" {
+		t.Fatalf("memory-hosted legacy result=%q error=%v", result, err)
+	}
+	assertPluginCleanup(t, root)
+}
+
 // TestDocumentEmbeddingsPlugin verifies a real model result and staging cleanup.
 func TestDocumentEmbeddingsPlugin(t *testing.T) {
 	input := os.Getenv("RMM_MSVC_TEST_INPUT")
